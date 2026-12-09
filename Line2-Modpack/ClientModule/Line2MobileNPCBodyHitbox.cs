@@ -38,6 +38,49 @@ namespace Unturned2.Line2
                 Physics.IgnoreCollision(ownCollider, mover, true);
         }
 
+        private static bool _selfTestLogged;
+
+        private void Start()
+        {
+            // One diagnostic per game session, on the first torso hitbox:
+            // can the SAME ray mask the native gun uses (DAMAGE_CLIENT)
+            // actually see this trigger? If not, no shot can ever report
+            // an NPC hit, and the problem is layer/physics, not damage.
+            if (_selfTestLogged || bodyPart != Line2MobileNPCInjurySystem.BodyPart.Torso)
+                return;
+            _selfTestLogged = true;
+            try
+            {
+                Collider own = GetComponent<Collider>();
+                if (own == null || !own.enabled) return;
+                Physics.SyncTransforms();
+                Vector3 center = own.bounds.center;
+                Vector3 from = center + transform.root.forward * 3f + Vector3.up * 0.05f;
+                Vector3 dir = (center - from).normalized;
+                RaycastHit hit;
+                bool any = Physics.Raycast(from, dir, out hit, 4f, RayMasks.DAMAGE_CLIENT);
+                // An arm in front of the torso is still this NPC's hitbox.
+                if (any && hit.collider.GetComponent<Line2MobileNPCBodyHitbox>() != null &&
+                    hit.collider.transform.root == transform.root)
+                    ProbeLogger.Log("NPC_HITBOX_RAYCAST_OK: gun mask sees NPC hitbox '" +
+                        hit.collider.name + "' (layer=" + hit.collider.gameObject.layer +
+                        " tag=" + hit.collider.tag + ")");
+                else
+                    ProbeLogger.Log("NPC_HITBOX_RAYCAST_FAIL: gun mask hit " +
+                        (any ? "'" + hit.collider.name + "' layer=" + hit.collider.gameObject.layer
+                             : "nothing") +
+                        " instead of torso (layer=" + gameObject.layer + " trigger=" + own.isTrigger +
+                        " rigidbody=" + (own.attachedRigidbody != null
+                            ? own.attachedRigidbody.name + " detectCollisions=" + own.attachedRigidbody.detectCollisions
+                            : "none") +
+                        " queriesHitTriggers=" + Physics.queriesHitTriggers + ")");
+            }
+            catch (System.Exception ex)
+            {
+                ProbeLogger.Log("NPC_HITBOX_RAYCAST_ERROR: " + ex.GetType().Name + " " + ex.Message);
+            }
+        }
+
         /// <summary>
         /// Called when constructing the inactive runtime template. Avoids relying
         /// on prefab-edited components or inaccurate inferred limb from ELimb.
