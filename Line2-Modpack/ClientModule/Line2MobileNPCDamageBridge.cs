@@ -40,15 +40,44 @@ namespace Unturned2.Line2
             Vector3 reportedPoint, float maximumRange, out Transform hitTransform,
             out float physicalHitDistance)
         {
+            string unusedReason;
+            return TryResolvePhysicalServerHit(origin, reportedPoint,
+                maximumRange, null, out hitTransform, out physicalHitDistance,
+                out unusedReason);
+        }
+
+        /// <summary>
+        /// Same authoritative first-contact trace, plus:
+        /// - shooterRoot: colliders that belong to the SHOOTER are skipped.
+        ///   The ray starts at the shooter's eye (look.aim), so on a
+        ///   listen host it can touch the shooter's own arm/body hitboxes
+        ///   first. Vanilla DamageTool.raycast has the same problem and
+        ///   handles it with ignorePlayer. Skipping your own body never
+        ///   lets a bullet pass through a wall, vehicle or another actor.
+        /// - rejectReason: names the first collider that blocked the hit,
+        ///   so probe.log shows WHY a hit was rejected.
+        /// </summary>
+        public static bool TryResolvePhysicalServerHit(Vector3 origin,
+            Vector3 reportedPoint, float maximumRange, Transform shooterRoot,
+            out Transform hitTransform, out float physicalHitDistance,
+            out string rejectReason)
+        {
             hitTransform = null;
             physicalHitDistance = 0f;
+            rejectReason = null;
             if (!Provider.isServer || !Level.isLoaded || maximumRange <= 0f)
+            {
+                rejectReason = "not server / level not loaded";
                 return false;
+            }
             Vector3 difference = reportedPoint - origin;
             float length = difference.magnitude;
             if (length < 0.05f || length > maximumRange + 1.0f
                 || float.IsNaN(length) || float.IsInfinity(length))
+            {
+                rejectReason = "invalid distance " + length.ToString("F1");
                 return false;
+            }
 
             // Players/zombies and physical clip/vehicle volumes must
             // block fallback player bullets too, not just map geometry.
@@ -58,14 +87,18 @@ namespace Unturned2.Line2
             // can be closer than its anatomical trigger volumes. A single
             // Physics.Raycast then rejects every firearm hit even though the
             // six original bone colliders are correctly installed.
-            // Sort all contacts and skip ONLY this same NPC's root motor;
-            // never skip map obstacles, other NPCs, players or vehicles.
+            // Sort all contacts and skip ONLY this same NPC's root motor
+            // and the shooter's own body; never skip map obstacles, other
+            // NPCs, other players or vehicles.
             RaycastHit[] contacts = Physics.RaycastAll(
                 origin, difference / length,
                 Mathf.Min(length + 0.75f, maximumRange + 1f),
                 mask, QueryTriggerInteraction.Collide);
             if (contacts == null || contacts.Length == 0)
+            {
+                rejectReason = "server ray touched nothing";
                 return false;
+            }
             System.Array.Sort(contacts, (left, right) =>
                 left.distance.CompareTo(right.distance));
             PrototypeNpcVitals firstNpc = null;
@@ -73,14 +106,32 @@ namespace Unturned2.Line2
             {
                 RaycastHit contact = contacts[i];
                 Collider candidate = contact.collider;
-                if (candidate == null || contact.distance > length + 0.75f)
+                if (candidate == null)
+                    continue;
+                if (contact.distance > length + 0.75f)
+                {
+                    rejectReason = "no NPC hitbox before reported point";
                     return false;
+                }
+                // The shooter's own colliders are not an obstruction.
+                if (shooterRoot != null &&
+                    candidate.transform.IsChildOf(shooterRoot))
+                    continue;
                 PrototypeNpcVitals owner =
                     candidate.GetComponentInParent<PrototypeNpcVitals>();
                 if (owner == null || owner.IsDead)
-                    return false; // a real obstruction, never shoot through it
+                {
+                    // a real obstruction, never shoot through it
+                    rejectReason = "blocked by " + Describe(candidate, contact.distance) +
+                        (HitboxLater(contacts, i + 1, length) ? " [npc-on-ray]" : "");
+                    return false;
+                }
                 if (firstNpc != null && firstNpc != owner)
+                {
+                    rejectReason = "another NPC in front: " + Describe(candidate, contact.distance) +
+                        " [npc-on-ray]";
                     return false; // another actor cannot be transparent
+                }
                 if (firstNpc == null)
                     firstNpc = owner;
                 if (candidate.GetComponent<Line2MobileNPCBodyHitbox>() != null)
@@ -94,9 +145,37 @@ namespace Unturned2.Line2
                 // colliders are physical obstructions.
                 if (!(candidate is CharacterController) ||
                     candidate.gameObject != owner.gameObject)
+                {
+                    rejectReason = "unmarked NPC collider: " + Describe(candidate, contact.distance) +
+                        " [npc-on-ray]";
                     return false;
+                }
+            }
+            rejectReason = "ray ended without NPC hitbox";
+            return false;
+        }
+
+        // Diagnostic only: was a live NPC hitbox further along the same
+        // ray? Separates "ordinary shot into the ground" from "NPC hit
+        // rejected because something sat in front of it".
+        private static bool HitboxLater(RaycastHit[] sorted, int start, float length)
+        {
+            for (int k = start; k < sorted.Length; ++k)
+            {
+                Collider c = sorted[k].collider;
+                if (c == null || sorted[k].distance > length + 0.75f) continue;
+                if (c.GetComponent<Line2MobileNPCBodyHitbox>() != null)
+                    return true;
             }
             return false;
+        }
+
+        private static string Describe(Collider collider, float distance)
+        {
+            if (collider == null) return "null";
+            return "'" + collider.name + "' layer=" + collider.gameObject.layer +
+                " tag=" + collider.tag + " trigger=" + collider.isTrigger +
+                " at " + distance.ToString("F2") + "m";
         }
 
 		public static bool TryApplyValidatedHit(Collider hitCollider, float damage,

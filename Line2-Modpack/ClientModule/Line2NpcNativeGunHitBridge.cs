@@ -81,20 +81,23 @@ namespace Unturned2.Line2
             // walls, barricades, vehicles and other blocking targets.
             Transform realHit;
             float physicalDistance;
+            string rejectReason;
             if (!Line2MobileNPCDamageBridge.TryResolvePhysicalServerHit(
-                start, reported, asset.range, out realHit,
-                out physicalDistance))
+                start, reported, asset.range, Player.player.transform,
+                out realHit, out physicalDistance, out rejectReason))
             {
-                // Diagnostic only: most bullet reports correctly hit terrain,
-                // so rate-limit rather than logging every ordinary shot.
-                // Helps distinguish an absent native event from an NPC
-                // anatomy/occlusion failure on a real Windows test.
-                if (Time.time >= _nextLogAt)
+                // Most bullet reports correctly hit terrain, so only
+                // rejections with a live NPC hitbox on the same ray are
+                // logged (throttled). The message names the collider that
+                // blocked the hit: layer, tag and trigger flag.
+                if (rejectReason != null && rejectReason.Contains("[npc-on-ray]") &&
+                    Time.time >= _nextLogAt)
                 {
-                    ProbeLogger.Log("NPC_GUN_RAY_UNRESOLVED: asset=" + asset.id +
+                    ProbeLogger.Log("NPC_GUN_RAY_REJECTED: asset=" + asset.id +
+                        " rayType=" + hit.type +
                         " reportedDistance=" + distance.ToString("F1") +
-                        " (first-hit validation rejected or no NPC volume)");
-                    _nextLogAt = Time.time + 8f;
+                        " reason=" + rejectReason);
+                    _nextLogAt = Time.time + 2f;
                 }
                 return;
             }
