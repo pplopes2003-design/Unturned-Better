@@ -16,6 +16,15 @@ namespace SDG.Unturned
         [SerializeField] private float searchRadius = 30f;
         [SerializeField] private int maximumExpansions = 1700;
         [SerializeField] private float replanningInterval = 1.0f;
+        /// <summary>
+        /// Passo 3 do plano de NavMesh: tenta primeiro uma rota completa no NavMesh
+        /// da Unity assado em runtime (MobileNPCNavMeshService). Se nao houver,
+        /// cai no planejador fisico antigo, sem mudar nada nele.
+        /// Desligue para comparar o comportamento antigo.
+        /// </summary>
+        public static bool UseUnityNavMeshFirst = true;
+        private float nextNavMeshRequestAt;
+        private float nextNavMeshLogAt;
 
         private CharacterController controller;
         private MobileNPCSpatialMemory spatialMemory;
@@ -91,6 +100,30 @@ namespace SDG.Unturned
             if (output == null) return false;
             output.Clear();
             if (!isActiveAndEnabled || controller == null) return false;
+
+            // NavMesh first. CalculatePath is cheap (no physics casts), so it has
+            // its own short per-agent throttle and does NOT consume the shared
+            // slot used by the expensive grid planner below.
+            if (UseUnityNavMeshFirst && MobileNPCNavMeshService.IsReady
+                && Time.time >= nextNavMeshRequestAt)
+            {
+                nextNavMeshRequestAt = Time.time + 0.25f;
+                if (MobileNPCNavMeshService.TryCalculateRoute(start, goal, output))
+                {
+                    LastPathFailed = false;
+                    diagnosticStatus = "unity-navmesh-route";
+                    if (Time.time >= nextNavMeshLogAt)
+                    {
+                        nextNavMeshLogAt = Time.time + 5f;
+                        Debug.Log("[MobileNPCNavMesh] Rota NavMesh para " + name
+                            + ": " + output.Count + " cantos, distancia reta="
+                            + Vector3.Distance(start, goal).ToString("0.0") + "m.", this);
+                    }
+                    return true;
+                }
+                diagnosticStatus = "unity-navmesh-no-complete-path";
+            }
+
             // Out-of-horizon calls must not consume the global planning
             // throttle: a real staging request may follow this same frame.
             if (Vector3.Distance(start, goal) > searchRadius)
