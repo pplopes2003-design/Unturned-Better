@@ -33,6 +33,10 @@ namespace SDG.Unturned
         public static float PeriodicRefreshSeconds = 60f;
         /// <summary>Tamanho do voxel. Menor = mais preciso e mais lento.</summary>
         public static float VoxelSize = 0.15f;
+        /// <summary>Espera depois que o jogador aparece, para as regioes ativarem.</summary>
+        public static float FirstBakeDelaySeconds = 8f;
+        /// <summary>Se o bake assincrono passar disso, registramos erro e refazemos.</summary>
+        public static float BuildTimeoutSeconds = 90f;
 
         /// <summary>
         /// Camadas cujos colisores viram geometria do NavMesh.
@@ -67,6 +71,10 @@ namespace SDG.Unturned
         private bool hasBuiltOnce;
         private float nextRefreshAt;
         private float buildStartedAt;
+        private float nextHeartbeatAt;
+        private float anchorSeenAt = -1f;
+        private static readonly Collider[] overlapBuffer = new Collider[8192];
+        private readonly Dictionary<int, int> physicsByLayer = new Dictionary<int, int>();
         private readonly List<NavMeshBuildSource> sources = new List<NavMeshBuildSource>(4096);
         private readonly List<NavMeshBuildMarkup> markups = new List<NavMeshBuildMarkup>();
         private readonly Dictionary<int, int> keptByLayer = new Dictionary<int, int>();
@@ -78,6 +86,8 @@ namespace SDG.Unturned
         public static bool IsReady => instance != null && instance.hasBuiltOnce;
         public static Bounds CurrentBounds { get; private set; }
         public static int LastRouteCornerCount { get; private set; }
+        /// <summary>Motivo da ultima falha de rota, para o log.</summary>
+        public static string LastFailureReason { get; private set; } = "";
 
         // ---- Ciclo de vida ----
 
@@ -113,16 +123,60 @@ namespace SDG.Unturned
         {
             if (!Provider.isServer)
                 return;
+            try
+            {
+                Tick();
+            }
+            catch (System.Exception exception)
+            {
+                // Sem isso, uma excecao aqui pararia o servico em silencio.
+                Debug.LogError("[MobileNPCNavMesh] ERRO no servico: " + exception);
+                pendingBuild = null;
+                nextRefreshAt = Time.realtimeSinceStartup + 10f;
+            }
+        }
+
+        private void Tick()
+        {
+            float now = Time.realtimeSinceStartup;
 
             if (pendingBuild != null)
             {
                 if (!pendingBuild.isDone)
+                {
+                    // Batimento: prova no log que o bake esta andando (ou travou).
+                    if (now >= nextHeartbeatAt)
+                    {
+                        nextHeartbeatAt = now + 5f;
+                        Debug.Log("[MobileNPCNavMesh] Bake em andamento: "
+                            + (pendingBuild.progress * 100f).ToString("0") + "%, "
+                            + (now - buildStartedAt).ToString("0") + "s.");
+                    }
+                    if (now - buildStartedAt > BuildTimeoutSeconds)
+                    {
+                        Debug.LogError("[MobileNPCNavMesh] Bake assincrono passou de "
+                            + BuildTimeoutSeconds + "s sem terminar. Abandonando e tentando de novo em 30s.");
+                        pendingBuild = null;
+                        nextRefreshAt = now + 30f;
+                    }
                     return;
+                }
                 FinishBuild();
             }
 
             Transform anchor = FindAnchor();
             if (anchor == null)
+            {
+                anchorSeenAt = -1f;
+                return;
+            }
+
+            // O Unturned so ativa os objetos (e os colisores) das regioes perto do
+            // jogador DEPOIS que ele aparece. Se assarmos no primeiro frame, quase
+            // nada existe ainda (foi o que o teste de 13/12 mostrou: 15 fontes).
+            if (anchorSeenAt < 0f)
+                anchorSeenAt = now;
+            if (now - anchorSeenAt < FirstBakeDelaySeconds)
                 return;
 
             Vector3 position = anchor.position;
@@ -131,7 +185,7 @@ namespace SDG.Unturned
             bool needsBuild = !hasBuiltOnce
                 || flatOffset.magnitude > RecenterDistance
                 || Mathf.Abs(position.y - builtCenter.y) > VolumeHeight * 0.35f
-                || (PeriodicRefreshSeconds > 0f && Time.realtimeSinceStartup >= nextRefreshAt);
+                || (PeriodicRefreshSeconds > 0f && now >= nextRefreshAt);
             if (needsBuild)
                 StartBuild(position);
         }
@@ -169,6 +223,7 @@ namespace SDG.Unturned
                 0, markups, sources);
             int collected = sources.Count;
             FilterUnreadableMeshes();
+            int physicsColliders = CountPhysicsColliders(bounds, mask);
             long collectMs = watch.ElapsedMilliseconds;
 
             if (navMeshData == null)
@@ -188,6 +243,7 @@ namespace SDG.Unturned
 
             pendingBounds = bounds;
             buildStartedAt = Time.realtimeSinceStartup;
+            nextHeartbeatAt = buildStartedAt + 5f;
             pendingBuild = NavMeshBuilder.UpdateNavMeshDataAsync(navMeshData, settings, sources, bounds);
             builtCenter = center;
             nextRefreshAt = Time.realtimeSinceStartup + Mathf.Max(5f, PeriodicRefreshSeconds);
@@ -195,6 +251,8 @@ namespace SDG.Unturned
             Debug.Log("[MobileNPCNavMesh] Bake iniciado: centro=" + center
                 + ", fontes coletadas=" + collected + ", usadas=" + sources.Count
                 + ", coleta=" + collectMs + "ms, navLayer=" + IncludeAuthoredNavLayer
+                + "\n  colisores fisicos ativos na caixa (Physics.OverlapBox): " + physicsColliders
+                + " -> " + FormatLayers(physicsByLayer)
                 + "\n  usadas por layer: " + FormatLayers(keptByLayer)
                 + "\n  DESCARTADAS (malha sem Read/Write) por layer: " + FormatLayers(droppedByLayer));
         }
@@ -226,6 +284,27 @@ namespace SDG.Unturned
             }
         }
 
+        /// <summary>
+        /// Conta, pela fisica, quantos colisores ativos existem na caixa. Se este
+        /// numero for bem maior que "fontes coletadas", o problema esta na coleta;
+        /// se for parecido e pequeno, os objetos ainda nao estavam ativos.
+        /// </summary>
+        private int CountPhysicsColliders(Bounds bounds, int mask)
+        {
+            physicsByLayer.Clear();
+            int count = Physics.OverlapBoxNonAlloc(bounds.center, bounds.extents, overlapBuffer,
+                Quaternion.identity, mask, QueryTriggerInteraction.Ignore);
+            for (int i = 0; i < count; ++i)
+            {
+                int layer = overlapBuffer[i].gameObject.layer;
+                int n;
+                physicsByLayer.TryGetValue(layer, out n);
+                physicsByLayer[layer] = n + 1;
+                overlapBuffer[i] = null;
+            }
+            return count;
+        }
+
         private static string FormatLayers(Dictionary<int, int> byLayer)
         {
             if (byLayer.Count == 0)
@@ -248,9 +327,33 @@ namespace SDG.Unturned
 
             NavMeshHit hit;
             bool anchorOnMesh = NavMesh.SamplePosition(builtCenter, out hit, 3f, NavMesh.AllAreas);
+
+            // Tamanho do resultado: 0 triangulos = nada andavel foi gerado.
+            NavMeshTriangulation triangulation = NavMesh.CalculateTriangulation();
+            int triangles = triangulation.indices != null ? triangulation.indices.Length / 3 : 0;
+
+            // Auto-teste de rota: do jogador ate 4 pontos a 12 m (N, L, S, O).
+            int complete = 0;
+            if (anchorOnMesh)
+            {
+                if (scratchPath == null)
+                    scratchPath = new NavMeshPath();
+                Vector3[] directions = { Vector3.forward, Vector3.right, Vector3.back, Vector3.left };
+                for (int i = 0; i < directions.Length; ++i)
+                {
+                    NavMeshHit target;
+                    if (NavMesh.SamplePosition(hit.position + directions[i] * 12f, out target, 4f, NavMesh.AllAreas)
+                        && NavMesh.CalculatePath(hit.position, target.position, NavMesh.AllAreas, scratchPath)
+                        && scratchPath.status == NavMeshPathStatus.PathComplete)
+                        ++complete;
+                }
+            }
+
             Debug.Log("[MobileNPCNavMesh] Bake concluido em " + seconds.ToString("0.00")
-                + "s. Jogador sobre o NavMesh? " + (anchorOnMesh ? "SIM" : "NAO")
-                + " (ver Scene view com AI Navigation > Show NavMesh).");
+                + "s. Triangulos=" + triangles
+                + ", jogador sobre o NavMesh? " + (anchorOnMesh ? "SIM" : "NAO")
+                + (anchorOnMesh ? " (ponto=" + hit.position + ")" : "")
+                + ", rotas de teste completas=" + complete + "/4.");
         }
 
         // ---- Consulta de rota (usada pelo MobileNPCIndependentRouteProvider) ----
@@ -263,21 +366,34 @@ namespace SDG.Unturned
         public static bool TryCalculateRoute(Vector3 start, Vector3 goal, List<Vector3> output)
         {
             LastRouteCornerCount = 0;
+            LastFailureReason = "";
             if (output == null || !IsReady)
+            {
+                LastFailureReason = "navmesh-not-ready";
                 return false;
+            }
 
             NavMeshHit startHit;
             NavMeshHit goalHit;
             if (!NavMesh.SamplePosition(start, out startHit, 1.5f, NavMesh.AllAreas))
+            {
+                LastFailureReason = "start-off-navmesh";
                 return false;
+            }
             if (!NavMesh.SamplePosition(goal, out goalHit, 2.0f, NavMesh.AllAreas))
+            {
+                LastFailureReason = CurrentBounds.Contains(goal) ? "goal-off-navmesh" : "goal-outside-baked-box";
                 return false;
+            }
 
             if (scratchPath == null)
                 scratchPath = new NavMeshPath();
             if (!NavMesh.CalculatePath(startHit.position, goalHit.position, NavMesh.AllAreas, scratchPath)
                 || scratchPath.status != NavMeshPathStatus.PathComplete)
+            {
+                LastFailureReason = "path-" + scratchPath.status;
                 return false;
+            }
 
             int count = scratchPath.GetCornersNonAlloc(scratchCorners);
             if (count < 2)

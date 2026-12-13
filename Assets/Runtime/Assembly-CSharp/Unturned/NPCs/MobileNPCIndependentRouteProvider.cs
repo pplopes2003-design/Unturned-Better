@@ -121,7 +121,14 @@ namespace SDG.Unturned
                     }
                     return true;
                 }
-                diagnosticStatus = "unity-navmesh-no-complete-path";
+                diagnosticStatus = "unity-navmesh-" + MobileNPCNavMeshService.LastFailureReason;
+                if (Time.time >= nextNavMeshLogAt)
+                {
+                    nextNavMeshLogAt = Time.time + 5f;
+                    Debug.Log("[MobileNPCNavMesh] Sem rota NavMesh para " + name + " ("
+                        + MobileNPCNavMeshService.LastFailureReason + "), usando planejador antigo. de="
+                        + start + " para=" + goal + ".", this);
+                }
             }
 
             // Out-of-horizon calls must not consume the global planning

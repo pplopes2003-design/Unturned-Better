@@ -67,3 +67,17 @@ O que cada resultado significa:
 ## 6. Aviso sobre o nome
 
 O jogo pode ser distribuído grátis entre amigos pela licença do U3 SDK, mas **não com o nome "Unturned"** (marca da Smartly Dressed Games). "Unturned 2" serve como nome interno; para distribuir, escolher outro nome.
+
+## 7. Resultado do teste de 13/12 e diagnóstico pela build
+
+Teste no Editor (Washington): só apareceu `Bake iniciado` com **15 fontes** (deveria ser centenas numa cidade) e nenhuma linha de conclusão; nada azul na Scene view.
+
+Hipótese principal: o bake começava no primeiro frame em que o jogador existe, antes de o Unturned ativar os objetos das regiões próximas (`LevelObject.UpdateActiveAndRenderersEnabled`). Correção: esperar 8 s depois de o jogador aparecer. Novos logs:
+- `colisores fisicos ativos na caixa`: contagem pela física, para comparar com as fontes coletadas.
+- `Bake em andamento: X%, Ys`: a cada 5 s, prova que o bake não travou. Passou de 90 s, registra ERRO e tenta de novo.
+- `Bake concluido ... Triangulos=N ... rotas de teste completas=K/4`: tamanho do NavMesh e 4 rotas de teste de 12 m a partir do jogador.
+- `Sem rota NavMesh para <NPC> (motivo)`: `start-off-navmesh`, `goal-off-navmesh`, `goal-outside-baked-box` ou `path-PathPartial`.
+
+Onde ficam os logs da build no Windows:
+- `Logs\Client.log`, dentro da pasta da build (ao lado do `.exe`).
+- `%USERPROFILE%\AppData\LocalLow\Smartly Dressed Games\Unturned\Player.log` (cole esse caminho na barra do Explorer).
