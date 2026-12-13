@@ -161,7 +161,11 @@ namespace SDG.Unturned
 			// treatment and HP remain authoritative on the server.
 			MobileNPCVisualAnimation visuals = GetComponent<MobileNPCVisualAnimation>();
 			if (visuals != null)
-				visuals.PlayMedicalUseAnimation();
+			{
+				float clipLength = visuals.PlayMedicalUseAnimation(consumed.id);
+				if (clipLength > 0f)
+					treatmentFinishesAt = Mathf.Max(treatmentFinishesAt, Time.time + clipLength);
+			}
 		}
 	}
 }

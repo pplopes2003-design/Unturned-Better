@@ -486,6 +486,9 @@ namespace SDG.Unturned
 
         private void LateUpdate()
         {
+            if (medicalPresentationUntil > 0f && (Time.time >= medicalPresentationUntil
+                || vitals != null && vitals.IsDead))
+                EndMedicalPresentation();
             if (vitals != null && vitals.IsDead)
                 return;
 
@@ -837,23 +840,123 @@ namespace SDG.Unturned
                 TryPlayActionClip("Shoot", "Fire", "Recoil");
         }
 
-        /// <summary>Best-effort visual treatment on the NPC's legacy rig.
-        /// Player consumables play the native Use clip, but the NPC_Client
-        /// prefab may not include it. Never impersonate PlayerAnimator or
-        /// apply health from an animation callback.</summary>
+        /// <summary>Old entry point (no item known): procedural care pose only.</summary>
         public void PlayMedicalUseAnimation()
         {
+            PlayMedicalUseAnimation(0);
+        }
+
+        /// <summary>
+        /// Same as the player (UseableConsumeable): the medical ITEM brings its
+        /// own "Use" clip in ItemAsset.animations, and its model is held in the
+        /// right hand. Before 2026-12-13 we looked for "Use" on the NPC body,
+        /// which never has it, so only a subtle procedural pose was shown.
+        /// Presentation only: health is still applied by the medical behaviour.
+        /// Returns the clip length (0 if no native clip), so the treatment can
+        /// last as long as the player's would.
+        /// </summary>
+        public float PlayMedicalUseAnimation(ushort itemId)
+        {
             if (vitals == null || vitals.IsDead)
-                return;
-            suppressWeaponPoseUntil = Mathf.Max(suppressWeaponPoseUntil, Time.time + 2.05f);
-            proceduralMedicalUntil = Time.time + 2.05f;
-            if (!TryPlayActionClip("Use"))
+                return 0f;
+            EndMedicalPresentation();
+
+            ItemAsset asset = itemId != 0 ? Assets.find(EAssetType.ITEM, itemId) as ItemAsset : null;
+            AnimationClip useClip = null;
+            if (asset != null && asset.animations != null)
+                for (int i = 0; i < asset.animations.Length; ++i)
+                    if (asset.animations[i] != null && asset.animations[i].legacy
+                        && asset.animations[i].name == "Use")
+                    {
+                        useClip = asset.animations[i];
+                        break;
+                    }
+
+            float duration = useClip != null ? Mathf.Clamp(useClip.length, 0.5f, 6f) : 2.05f;
+            suppressWeaponPoseUntil = Mathf.Max(suppressWeaponPoseUntil, Time.time + duration);
+            medicalPresentationUntil = Time.time + duration;
+
+            // Gun leaves the hand while the bandage/medkit is used, like a player.
+            if (boundWeaponModel != null && boundWeaponModel.gameObject.activeSelf)
             {
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
-                Debug.Log("[MobileNPCMedical] Native Use clip absent; procedural care pose active npc="
-                    + name + ".", this);
-#endif
+                boundWeaponModel.gameObject.SetActive(false);
+                medicalHidGun = true;
             }
+
+            Transform rightHook = weaponRightHand != null ? weaponRightHand.Find("Right_Hook") : null;
+            if (asset != null && rightHook != null)
+            {
+                GameObject prefab = asset.equipablePrefab != null ? asset.equipablePrefab : asset.item;
+                if (prefab != null)
+                {
+                    Material temporaryMaterial;
+                    medicalModel = ItemTool.InstantiateItem(100, asset.getState(), false, asset, null, true,
+                        null, out temporaryMaterial, null, prefabOverride: prefab);
+                    if (medicalModel != null)
+                    {
+                        medicalModel.SetParent(rightHook, false);
+                        medicalModel.localPosition = Vector3.zero;
+                        medicalModel.localRotation = Quaternion.Euler(0f, 0f, 90f);
+                        medicalModel.localScale = Vector3.one;
+                        medicalModel.DestroyRigidbody();
+                        Layerer.enemy(medicalModel);
+                    }
+                }
+            }
+
+            bool played = false;
+            if (useClip != null && legacyAnimation != null
+                && weaponLeftShoulder != null && weaponRightShoulder != null)
+            {
+                medicalStateName = "MobileNPC_Medical_" + itemId;
+                if (legacyAnimation[medicalStateName] == null)
+                    legacyAnimation.AddClip(useClip, medicalStateName);
+                AnimationState state = legacyAnimation[medicalStateName];
+                if (state != null)
+                {
+                    state.AddMixingTransform(weaponLeftShoulder, true);
+                    state.AddMixingTransform(weaponRightShoulder, true);
+                    if (medicalModel != null)
+                        state.AddMixingTransform(medicalModel, true);
+                    state.layer = 2; // above the weapon hold layer (1)
+                    state.wrapMode = WrapMode.Once;
+                    legacyAnimation.enabled = true;
+                    legacyAnimation.Stop(medicalStateName);
+                    legacyAnimation.Play(medicalStateName);
+                    played = legacyAnimation.IsPlaying(medicalStateName);
+                }
+            }
+            if (!played)
+                proceduralMedicalUntil = Time.time + duration;
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+            Debug.Log("[MobileNPCMedical] Use presentation npc=" + name + " item=" + itemId
+                + " nativeClip=" + (useClip != null) + " played=" + played
+                + " modelInHand=" + (medicalModel != null)
+                + " duration=" + duration.ToString("0.00") + "s.", this);
+#endif
+            return played ? duration : 0f;
+        }
+
+        private float medicalPresentationUntil;
+        private Transform medicalModel;
+        private bool medicalHidGun;
+        private string medicalStateName;
+
+        private void EndMedicalPresentation()
+        {
+            if (medicalModel != null)
+            {
+                Destroy(medicalModel.gameObject);
+                medicalModel = null;
+            }
+            if (medicalHidGun && boundWeaponModel != null)
+                boundWeaponModel.gameObject.SetActive(true);
+            medicalHidGun = false;
+            if (legacyAnimation != null && !string.IsNullOrEmpty(medicalStateName)
+                && legacyAnimation[medicalStateName] != null)
+                legacyAnimation.Stop(medicalStateName);
+            medicalStateName = null;
+            medicalPresentationUntil = 0f;
         }
 
         private void HandleReloadStarted()

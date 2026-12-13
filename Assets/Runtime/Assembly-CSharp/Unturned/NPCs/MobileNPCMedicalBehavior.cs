@@ -94,7 +94,12 @@ namespace SDG.Unturned
 #endif
 			MobileNPCVisualAnimation visual = GetComponent<MobileNPCVisualAnimation>();
 			if (visual != null)
-				visual.PlayMedicalUseAnimation();
+			{
+				// Like the player: the treatment lasts as long as the item's Use clip.
+				float clipLength = visual.PlayMedicalUseAnimation(reserved.id);
+				if (clipLength > 0f)
+					treatmentFinishesAt = Mathf.Max(treatmentFinishesAt, Time.time + clipLength);
+			}
 		}
 
 		private void Update()
