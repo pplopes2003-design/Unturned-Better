@@ -125,6 +125,7 @@ namespace SDG.Unturned
 
         private void OnDestroy()
         {
+            MobileNPCWindowLinks.Clear();
             if (navMeshInstance.valid)
                 navMeshInstance.Remove();
             if (instance == this)
@@ -373,6 +374,15 @@ namespace SDG.Unturned
                         && scratchPath.status == NavMeshPathStatus.PathComplete)
                         ++complete;
                 }
+            }
+
+            try
+            {
+                MobileNPCWindowLinks.Rebuild(triangulation, CurrentBounds);
+            }
+            catch (System.Exception exception)
+            {
+                Debug.LogError("[MobileNPCWindow] ERRO ao procurar janelas: " + exception);
             }
 
             Debug.Log("[MobileNPCNavMesh] Bake concluido em " + seconds.ToString("0.00")
