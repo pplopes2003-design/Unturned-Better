@@ -24,6 +24,8 @@ namespace SDG.Unturned
             if (!subscribed)
             {
                 Level.onPostLevelLoaded += OnPostLevelLoaded;
+                // Remove the runtime NavMesh of the old map when leaving it.
+                Level.onLevelExited += MobileNPCNavMeshService.DestroyForMapChange;
                 subscribed = true;
             }
 
@@ -49,6 +51,10 @@ namespace SDG.Unturned
             {
                 return;
             }
+
+            // Runtime Unity NavMesh around the host player (route planning only;
+            // the CharacterController motor still moves the NPC on the server).
+            MobileNPCNavMeshService.CreateForLoadedMap();
 
             // Snapshot outgoing NPCs using the outgoing mode and map key before
             // switching the dedicated server to its next authoritative mode.
