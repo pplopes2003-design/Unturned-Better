@@ -1187,7 +1187,8 @@ namespace SDG.Unturned
 					// Raise the initial survival population only where the map
 					// already authors enough valid spawnpoints. Never duplicate a
 					// spawnpoint or override a disabled zombie-spawn region.
-					if (Level.info.type == ELevelType.SURVIVAL
+					if (UseExtraZombiePopulation
+						&& Level.info.type == ELevelType.SURVIVAL
 						&& LevelNavigation.flagData[bound].spawnZombies
 						&& regionMaxZombies > 0)
 					{
@@ -2003,8 +2004,19 @@ namespace SDG.Unturned
 			return valid;
 		}
 
+		/// <summary>
+		/// false (padrao) = quantidade de zumbis do jogo original: o mapa decide o
+		/// maximo por regiao e os zumbis renascem so pelos timers normais.
+		/// true = liga os dois extras da Linha 1: eleva cada regiao para 30
+		/// (40 na lua cheia) e faz "eventos de horda" que revivem 10-30 zumbis
+		/// juntos a cada 180 s.
+		/// </summary>
+		public static bool UseExtraZombiePopulation = false;
+
 		private static void UpdateHordeRespawnEventServer()
 		{
+			if (!UseExtraZombiePopulation)
+				return;
 			if (!Provider.isServer
 				|| Level.info.type != ELevelType.SURVIVAL || regions == null
 				|| LevelZombies.zombies == null)
