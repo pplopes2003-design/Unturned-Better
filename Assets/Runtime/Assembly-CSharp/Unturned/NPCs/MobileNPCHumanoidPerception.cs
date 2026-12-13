@@ -25,7 +25,18 @@ namespace SDG.Unturned
 		// Layer 22 holds Unturned's navigation geometry. It is not a
 		// physical opaque facade and must not act as an eyesight wall.
 		// Keep actual level/building/player colliders in the LOS mask.
-		[SerializeField] private LayerMask obstructionMask = ~(1 << 22);
+		//
+		// 2026-12-13: the old mask (~NAVMESH) also contained SMALL, DEBRIS,
+		// ITEM, LOGIC, CLIP (invisible walls), WATER, TRAP, IGNORE_RAYCAST...
+		// so curtains, plants, window frames/props and invisible volumes
+		// blinded NPCs at windows, while the player sees through them.
+		// Now: the same solid layers that block a native sentry gun
+		// (RayMasks.BLOCK_SENTRY) plus the bodies that can be SEEN
+		// (players, zombies, NPC agents, animals), because the sight test
+		// needs the ray to hit the target itself.
+		[SerializeField] private LayerMask obstructionMask = RayMasks.BLOCK_SENTRY
+			| RayMasks.PLAYER | RayMasks.ENEMY | RayMasks.AGENT | RayMasks.ENTITY;
+		private float nextBlockedSightLogAt;
 
 		private MobileNPCBrainDriver brain;
 		private MobileNPCHumanoidMotor motor;
@@ -522,7 +533,21 @@ namespace SDG.Unturned
 						if (headPlayer != candidate
 							&& (headHit != null || Physics.Linecast(eye,
 								headPoint, obstructionMask, QueryTriggerInteraction.Ignore)))
+						{
+							// Diagnostic for windows: name the collider that hid
+							// the player, so we know if it is glass, a frame or a wall.
+							if (Time.time >= nextBlockedSightLogAt)
+							{
+								nextBlockedSightLogAt = Time.time + 3f;
+								Transform blocker = headHit != null ? headHit : nearestTransform;
+								Debug.Log("[MobileNPCSight] Player hidden from " + name
+									+ " by collider=" + (blocker != null ? blocker.name : "?")
+									+ " root=" + (blocker != null ? blocker.root.name : "?")
+									+ " layer=" + (blocker != null ? LayerMask.LayerToName(blocker.gameObject.layer) : "?")
+									+ " distance=" + Mathf.Sqrt(distanceSquared).ToString("0.0") + "m.", this);
+							}
 							continue;
+						}
 					}
 				}
 

@@ -431,5 +431,78 @@ namespace SDG.Unturned
             LastRouteCornerCount = count;
             return true;
         }
+
+        // ---- Ponto de recuo (usado pelo MobileNPCBrainDriver) ----
+
+        private static NavMeshPath retreatPath;
+
+        /// <summary>
+        /// Procura um lugar para recuar que o NPC consiga ALCANCAR andando e,
+        /// de preferencia, onde a ameaca NAO o veja (parede no meio).
+        ///
+        /// Logica: testa 8 direcoes num leque de 240 graus virado para longe da
+        /// ameaca, a 8, 12 e 16 m. Para cada ponto: (1) existe chao no NavMesh?
+        /// (2) existe rota completa ate la, sem volta enorme? (3) a ameaca tem
+        /// linha de visao ate o ponto? Ganha o ponto com melhor nota:
+        /// longe da ameaca + escondido - caminho longo.
+        /// Antes, o codigo testava UM ponto a 9 m em linha reta; dentro de casa
+        /// esse ponto quase sempre caia atras de uma parede e o NPC ficava parado.
+        /// </summary>
+        public static bool TryFindRetreatPoint(Vector3 from, Vector3 threat, out Vector3 best)
+        {
+            best = from;
+            if (!IsReady)
+                return false;
+            NavMeshHit startHit;
+            if (!NavMesh.SamplePosition(from, out startHit, 1.5f, NavMesh.AllAreas))
+                return false;
+            if (retreatPath == null)
+                retreatPath = new NavMeshPath();
+
+            Vector3 away = from - threat;
+            away.y = 0f;
+            if (away.sqrMagnitude < 0.01f)
+                away = Vector3.forward;
+            away.Normalize();
+
+            float[] distances = { 8f, 12f, 16f };
+            float bestScore = float.NegativeInfinity;
+            bool found = false;
+            Vector3 threatEye = threat + Vector3.up * 1.5f;
+            for (int d = 0; d < 8; ++d)
+            {
+                float angle = -120f + d * (240f / 7f);
+                Vector3 direction = Quaternion.AngleAxis(angle, Vector3.up) * away;
+                for (int r = 0; r < distances.Length; ++r)
+                {
+                    NavMeshHit pointHit;
+                    if (!NavMesh.SamplePosition(startHit.position + direction * distances[r],
+                        out pointHit, 2f, NavMesh.AllAreas))
+                        continue;
+                    if (!NavMesh.CalculatePath(startHit.position, pointHit.position,
+                        NavMesh.AllAreas, retreatPath)
+                        || retreatPath.status != NavMeshPathStatus.PathComplete)
+                        continue;
+                    float pathLength = 0f;
+                    int corners = retreatPath.GetCornersNonAlloc(scratchCorners);
+                    for (int c = 1; c < corners; ++c)
+                        pathLength += Vector3.Distance(scratchCorners[c - 1], scratchCorners[c]);
+                    // Rota que passa perto da ameaca ou da volta enorme: descarta.
+                    if (pathLength > distances[r] * 2.5f)
+                        continue;
+                    bool hidden = Physics.Linecast(threatEye, pointHit.position + Vector3.up * 1.4f,
+                        RayMasks.BLOCK_SENTRY, QueryTriggerInteraction.Ignore);
+                    float score = Vector3.Distance(pointHit.position, threat)
+                        + (hidden ? 12f : 0f) - pathLength * 0.4f;
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        best = pointHit.position;
+                        found = true;
+                    }
+                }
+            }
+            return found;
+        }
     }
 }

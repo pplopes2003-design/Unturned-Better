@@ -643,7 +643,16 @@ namespace SDG.Unturned
 			{
 				Vector3 away = transform.position - threatPosition;
 				away.y = 0f;
-				if (away.sqrMagnitude > 0.01f)
+				// First choice: a NavMesh-validated retreat point (reachable,
+				// preferably hidden from the threat). See MobileNPCNavMeshService.
+				if (MobileNPCNavMeshService.TryFindRetreatPoint(transform.position,
+					threatPosition, out Vector3 navRetreat))
+				{
+					tactics.ReportValidatedRetreatPoint(navRetreat, Time.time);
+					Debug.Log("[MobileNPCRetreat] NavMesh retreat for " + name
+						+ " to " + navRetreat + " (threat at " + threatPosition + ").", this);
+				}
+				else if (away.sqrMagnitude > 0.01f)
 				{
 					Vector3 candidate = transform.position + away.normalized * 9f;
 					// Matching floor height is not proof of a traversable route:
@@ -660,6 +669,8 @@ namespace SDG.Unturned
 					}
 					else
 					{
+						Debug.Log("[MobileNPCRetreat] No reachable retreat point for " + name
+							+ " (navmesh ready=" + MobileNPCNavMeshService.IsReady + ").", this);
 						// If the map offers no safe retreat point, avoid blindly charging the shooter.
 						brain.ReportNoise(transform.position, Time.time, 4f);
 					}
