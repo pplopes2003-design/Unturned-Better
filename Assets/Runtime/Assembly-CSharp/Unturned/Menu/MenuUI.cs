@@ -462,6 +462,13 @@ namespace SDG.Unturned
 				return;
 			}
 
+			if (MenuPlayFriendsHostUI.IsActive)
+			{
+				MenuPlayFriendsHostUI.Close();
+				MenuPlayUI.open();
+				return;
+			}
+
 			if (MenuPlayConnectUI.active || MenuPlayUI.serverListUI.active || MenuPlaySingleplayerUI.active || MenuPlayLobbiesUI.active || MenuPlayUI.serverBookmarksUI.active || MenuPlayUI.onlineSafetyUI.active)
 			{
 				MenuPlayConnectUI.close();
@@ -891,6 +898,10 @@ namespace SDG.Unturned
 
 				window = new SleekWindow();
 
+				// The custom NPC settings page uses static Glazier controls. Returning
+				// from gameplay recreates this menu tree, so invalidate the old controls
+				// before the next settings-page open.
+				MenuConfigurationMobileNPCUI.ResetForMenuReload();
 				container = new SleekFullscreenBox();
 				container.SizeScale_X = 1;
 				container.SizeScale_Y = 1;

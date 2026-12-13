@@ -113,6 +113,16 @@ namespace SDG.Unturned
 
 		private IUnturnedPathfindingMovementComponentInterface seeker;
 		private Player player;
+		// Mobile NPCs have their own server-authoritative vitals rather than Player.life.
+		private MobileNPCHumanoidVitals mobileNPCTarget;
+		/// <summary>Authoritative direct aggression evidence for the NPC being hunted.</summary>
+		public bool IsHuntingMobileNPC(MobileNPCHumanoidVitals candidate)
+		{
+			return Provider.isServer && !isDead && isHunting && candidate != null
+				&& !candidate.IsDead && mobileNPCTarget == candidate;
+		}
+
+		private static readonly List<MobileNPCBrainDriver> mobileNPCTargetCandidates = new List<MobileNPCBrainDriver>(32);
 
 		/// <summary>
 		/// If zombie is stuck this was a nearby barricade potentially blocking our path.
@@ -202,6 +212,17 @@ namespace SDG.Unturned
 		private bool isWandering;
 		private bool isTicking;
 
+		// Local off-nav corner detour. This is deliberately not a global route,
+		// doesn't reveal map topology, and never changes the native chase target.
+		private Vector3 offNavDetourWaypoint;
+		private Vector3 offNavDetourTargetAtSelection;
+		private Vector3 offNavLastProgressPosition;
+		private float offNavDetourUntil;
+		private float offNavNextDetourScanAt;
+		private float offNavNextProgressCheckAt;
+		private int offNavStallCount;
+
+
 		#region IExplosionDamageable
 		public bool Equals(IExplosionDamageable obj)
 		{
@@ -229,6 +250,11 @@ namespace SDG.Unturned
 				return;
 			}
 
+			// The native DamageTool.explode() already calls
+			// AlertTool.alert(parameters.point, parameters.alertRadius) ONCE
+			// per explosion, outside this per-victim damage callback.
+			// Never rebroadcast it from each affected zombie: that creates
+			// inconsistent noise radii and retargets unrelated investigations.
 			if (!damageParameters.shouldAffectZombies)
 			{
 				return;
@@ -249,6 +275,7 @@ namespace SDG.Unturned
 					return;
 				}
 			}
+
 
 			if (explosionParameters.playImpactEffect)
 			{
@@ -352,6 +379,19 @@ namespace SDG.Unturned
 		private EHuntType huntType;
 
 		private bool isLeaving;
+		private bool isInvestigationIdle;
+		private bool isInvestigationFinalAlert;
+		private Vector3 investigationHome;
+		public bool isIdleAfterInvestigation => isInvestigationIdle;
+		private bool isReturningToSpawn;
+		private float investigationIdleUntil;
+		private Vector3 investigationCenter;
+		private float investigationUntil;
+		private int investigationWandersRemaining;
+		private bool isInvestigationWanderTarget;
+		private int stuckPointRecoveryAttempts;
+		private const float INVESTIGATION_WANDER_RADIUS = 15.0f;
+		private const int INVESTIGATION_MAX_WANDERS = 12;
 		private bool isStunned;
 		private bool isStuck;
 		private Vector3 leaveTo;
@@ -433,6 +473,8 @@ namespace SDG.Unturned
 			SetCountedAsAliveBossInZombieRegion(isBoss);
 
 			transform.position = newPosition;
+			investigationHome = newPosition;
+			isInvestigationFinalAlert = false;
 			transform.rotation = Quaternion.Euler(0, newAngle * 2, 0);
 
 			updateDifficulty();
@@ -857,6 +899,10 @@ namespace SDG.Unturned
 			}
 
 			lastStartle = Time.time;
+			// Startle plays a native zombie vocalization. Notify only on the
+			// authoritative server: audio alone does not expose the zombie type.
+			if (Provider.isServer)
+				MobileNPCRegistry.NotifyZombieGrowl(transform.position);
 			specialStartleDelay = Random.Range(1.0f, 2.0f);
 			isPlayingStartle = true;
 
@@ -1072,6 +1118,11 @@ namespace SDG.Unturned
 
 		public void alert(Player newPlayer)
 		{
+			isInvestigationIdle = false;
+			isInvestigationFinalAlert = false;
+			isReturningToSpawn = false;
+			investigationWandersRemaining = 0;
+
 			if (isDead)
 			{
 				return;
@@ -1084,6 +1135,10 @@ namespace SDG.Unturned
 
 			if (player == null)
 			{
+				if (mobileNPCTarget != null && !mobileNPCTarget.IsDead
+					&& (mobileNPCTarget.transform.position - transform.position).sqrMagnitude
+						<= (newPlayer.transform.position - transform.position).sqrMagnitude)
+					return;
 				if (!isHunting)
 				{
 					if (!isLeaving)
@@ -1121,6 +1176,7 @@ namespace SDG.Unturned
 					}
 				}
 
+				mobileNPCTarget = null;
 				isHunting = true;
 				huntType = EHuntType.PLAYER;
 				isPulled = true;
@@ -1139,11 +1195,13 @@ namespace SDG.Unturned
 				lastHunted = Time.time;
 				lastStuck = Time.time;
 				stuckSearchTimer = 0.0f;
+				ResetOffNavigationDetour();
 
 				player = newPlayer;
 				target.position = player.transform.position;
 				seeker.CanSearch = true;
 				seeker.CanMove = true;
+				setTicking(true);
 
 				if (isMega)
 				{
@@ -1222,11 +1280,137 @@ namespace SDG.Unturned
 			}
 		}
 
+		/// <summary>
+		/// Starts a player-style pursuit against a living mobile NPC, routing melee damage
+		/// through the NPC's own server-authoritative vitals instead of Player-only APIs.
+		/// </summary>
+		public void alert(MobileNPCHumanoidVitals newTarget)
+		{
+			if (!Provider.isServer || isDead || newTarget == null || newTarget.IsDead
+				|| !newTarget.gameObject.activeInHierarchy)
+			{
+				return;
+			}
+
+			if (mobileNPCTarget == newTarget)
+			{
+				target.position = newTarget.transform.position;
+				return;
+			}
+
+			float npcDistance = (newTarget.transform.position - transform.position).sqrMagnitude;
+			if (player != null && !player.life.isDead
+				&& (player.transform.position - transform.position).sqrMagnitude <= npcDistance)
+				return;
+			if (mobileNPCTarget != null && !mobileNPCTarget.IsDead
+				&& (mobileNPCTarget.transform.position - transform.position).sqrMagnitude <= npcDistance)
+				return;
+			// Switching from player to NPC must clear the previous
+			// player target, just as the native player alert clears NPC.
+			player = null;
+
+			if (!isHunting && !isLeaving)
+			{
+				if (speciality == EZombieSpeciality.CRAWLER)
+				{
+					ZombieManager.sendZombieStartle(this, Random.value < 0.5f ? (byte) 3 : (byte) 6);
+				}
+				else if (speciality == EZombieSpeciality.SPRINTER)
+				{
+					ZombieManager.sendZombieStartle(this, Random.value < 0.5f ? (byte) 4 : (byte) 5);
+				}
+				else
+				{
+					ZombieManager.sendZombieStartle(this, (byte) Random.Range(0, 3));
+				}
+			}
+
+			isInvestigationIdle = false;
+			isReturningToSpawn = false;
+			investigationWandersRemaining = 0;
+			mobileNPCTarget = newTarget;
+			ResetOffNavigationDetour();
+			// The zombie has already confirmed line of sight to this NPC. Feed that
+			// validated threat back to the NPC brain so differing collider/raycast setups
+			// cannot leave the NPC idle while a zombie is actively hunting it.
+			MobileNPCBrainDriver targetBrain = newTarget.GetComponent<MobileNPCBrainDriver>();
+			targetBrain?.ReportVisibleTarget(transform);
+			isHunting = true;
+			huntType = EHuntType.PLAYER;
+			isLeaving = false;
+			isMoving = false;
+			isStuck = false;
+			lastHunted = Time.time;
+			lastStuck = Time.time;
+			stuckSearchTimer = 0.0f;
+			target.position = newTarget.transform.position;
+			seeker.CanSearch = true;
+			seeker.CanMove = true;
+			seeker.CanTurn = true;
+			path = EZombiePath.RUSH;
+			setTicking(true);
+		}
+
 		public void alert(Vector3 newPosition, bool isStartling)
 		{
 			if (isDead)
 			{
 				return;
+			}
+
+			// Any living visible humanoid has priority over a sound point.
+			// Players and mobile NPCs use identical distance ranking here;
+			// neither entity type receives a hard-coded preference.
+			Player priorityPlayer = FindPriorityVisiblePlayer();
+			MobileNPCHumanoidVitals priorityNPC = FindPriorityVisibleNPC();
+			float playerDistance = priorityPlayer != null
+				? (priorityPlayer.transform.position - transform.position).sqrMagnitude
+				: float.PositiveInfinity;
+			float npcDistance = priorityNPC != null
+				? (priorityNPC.transform.position - transform.position).sqrMagnitude
+				: float.PositiveInfinity;
+			if (playerDistance <= npcDistance && priorityPlayer != null)
+			{
+				alert(priorityPlayer);
+				return;
+			}
+			if (priorityNPC != null)
+			{
+				alert(priorityNPC);
+				return;
+			}
+
+			if (isInvestigationIdle)
+			{
+				isInvestigationIdle = false;
+				isReturningToSpawn = false;
+			}
+
+			// Do not let a noise/search waypoint replace an active living humanoid target.
+			if (mobileNPCTarget != null && !mobileNPCTarget.IsDead)
+			{
+				return;
+			}
+
+			// Keep vanilla noise priority: an already-point-investigating zombie
+			// only switches to a NEW sound when it is CLOSER than its present
+			// point. Previous custom code replaced it on every remote shot,
+			// including a sound behind its back, and overwrote the search
+			// center even when the new point was never accepted.
+			bool acceptsNewSound = !isInvestigationWanderTarget && !isReturningToSpawn
+				&& (!isHunting || huntType == EHuntType.POINT
+					&& (newPosition - transform.position).sqrMagnitude
+						< (target.position - transform.position).sqrMagnitude);
+			// Only a real external alert (vanilla AlertTool uses startling)
+			// starts the optional search window. Movement waypoints,
+			// tiny ambient shuffles and local pursuit recovery do not
+			// secretly become 18-second sound investigations.
+			if (acceptsNewSound && isStartling)
+			{
+				stuckPointRecoveryAttempts = 0;
+				investigationCenter = newPosition;
+				investigationUntil = Time.time + Random.Range(30f, 45f);
+				investigationWandersRemaining = INVESTIGATION_MAX_WANDERS;
 			}
 
 			if (player == null)
@@ -1290,15 +1474,167 @@ namespace SDG.Unturned
 					target.position = newPosition;
 					seeker.CanSearch = true;
 					seeker.CanMove = true;
+					setTicking(true);
+				}
+				else if (isInvestigationWanderTarget)
+				{
+					// Internal search legs must be allowed to move away from the previous
+					// target; otherwise the vanilla "closer target only" rule can discard
+					// most of the investigation sweep.
+					target.position = newPosition;
+					lastHunted = Time.time;
+					lastStuck = Time.time;
+					stuckSearchTimer = 0.0f;
+					isMoving = false;
+					isStuck = false;
+					seeker.CanSearch = true;
+					seeker.CanMove = true;
 				}
 				else
 				{
-					if ((newPosition - transform.position).sqrMagnitude < (target.position - transform.position).sqrMagnitude)
+					// The vanilla sound rule switches only to a closer point.
+					// Do not override an ongoing investigation due to distant
+					// gunfire/explosions from another side of the map.
+					if (huntType == EHuntType.POINT && acceptsNewSound)
+					{
+						target.position = newPosition;
+						lastHunted = Time.time;
+						lastStuck = Time.time;
+						stuckSearchTimer = 0.0f;
+						isMoving = false;
+						isStuck = false;
+						seeker.CanSearch = true;
+						seeker.CanMove = true;
+					}
+					else if ((newPosition - transform.position).sqrMagnitude < (target.position - transform.position).sqrMagnitude)
 					{
 						target.position = newPosition;
 					}
 				}
 			}
+		}
+
+		/// <summary>
+		/// Finds the nearest living mobile NPC within the close-priority radius when the
+		/// zombie has a clean line of sight. Player targets are checked first by the caller.
+		/// </summary>
+		private MobileNPCHumanoidVitals FindPriorityVisibleNPC()
+		{
+			if (!Provider.isServer)
+			{
+				return null;
+			}
+
+			const float prioritySightRange = 20.0f;
+			float bestDistanceSquared = prioritySightRange * prioritySightRange;
+			Vector3 eye = transform.position + Vector3.up * 1.55f;
+			MobileNPCHumanoidVitals best = null;
+			MobileNPCRegistry.CopyActiveDrivers(mobileNPCTargetCandidates);
+
+			for (int i = 0; i < mobileNPCTargetCandidates.Count; ++i)
+			{
+				MobileNPCBrainDriver driver = mobileNPCTargetCandidates[i];
+				MobileNPCHumanoidVitals candidate = driver != null ? driver.GetComponent<MobileNPCHumanoidVitals>() : null;
+				if (candidate == null || candidate.IsDead || !candidate.gameObject.activeInHierarchy)
+				{
+					continue;
+				}
+
+				Vector3 aimPoint = candidate.transform.position + Vector3.up * 1.0f;
+				Vector3 offset = aimPoint - eye;
+				float distanceSquared = offset.sqrMagnitude;
+				if (distanceSquared < 0.01f || distanceSquared > bestDistanceSquared)
+				{
+					continue;
+				}
+
+				float distance = Mathf.Sqrt(distanceSquared);
+				if (Physics.Raycast(eye, offset / distance, Mathf.Max(0.01f, distance - 0.1f),
+					RayMasks.BLOCK_SENTRY, QueryTriggerInteraction.Ignore))
+				{
+					continue;
+				}
+
+				best = candidate;
+				bestDistanceSquared = distanceSquared;
+			}
+
+			return best;
+		}
+
+		/// <summary>Called by ZombieManager so even currently idle zombies can acquire mobile NPCs.</summary>
+		public void TryAcquireVisibleMobileNPCTarget()
+		{
+			if (!Provider.isServer || isDead)
+				return;
+
+			// Equal sight priority for player and mobile NPC. The closer
+			// VISIBLE living humanoid wins, regardless of entity type.
+			// An already engaged target is not replaced by a farther one.
+			Player visiblePlayer = FindPriorityVisiblePlayer();
+			MobileNPCHumanoidVitals visibleNPC = FindPriorityVisibleNPC();
+			float playerDistance = visiblePlayer != null
+				? (visiblePlayer.transform.position - transform.position).sqrMagnitude
+				: float.PositiveInfinity;
+			float npcDistance = visibleNPC != null
+				? (visibleNPC.transform.position - transform.position).sqrMagnitude
+				: float.PositiveInfinity;
+			float currentDistance = player != null
+				? (player.transform.position - transform.position).sqrMagnitude
+				: mobileNPCTarget != null && !mobileNPCTarget.IsDead
+					? (mobileNPCTarget.transform.position - transform.position).sqrMagnitude
+					: float.PositiveInfinity;
+			if (playerDistance <= npcDistance && playerDistance < currentDistance)
+				alert(visiblePlayer);
+			else if (npcDistance < playerDistance && npcDistance < currentDistance)
+				alert(visibleNPC);
+		}
+
+		private Player FindPriorityVisiblePlayer()
+		{
+			if (!Provider.isServer || Provider.clients == null)
+			{
+				return null;
+			}
+
+			const float prioritySightRange = 20.0f;
+			const float prioritySightRangeSquared = prioritySightRange * prioritySightRange;
+			Vector3 eye = transform.position + Vector3.up * 1.55f;
+			Player best = null;
+			float bestDistanceSquared = prioritySightRangeSquared;
+
+			for (int i = 0; i < Provider.clients.Count; ++i)
+			{
+				SteamPlayer steamPlayer = Provider.clients[i];
+				Player candidate = steamPlayer != null ? steamPlayer.player : null;
+				if (candidate == null || candidate.life == null || candidate.life.isDead
+					|| !candidate.gameObject.activeInHierarchy)
+				{
+					continue;
+				}
+
+				Vector3 aimPoint = candidate.transform.position + Vector3.up * 1.0f;
+				Vector3 offset = aimPoint - eye;
+				float distanceSquared = offset.sqrMagnitude;
+				if (distanceSquared < 0.01f || distanceSquared > bestDistanceSquared)
+				{
+					continue;
+				}
+
+				float distance = Mathf.Sqrt(distanceSquared);
+				// Check only the segment before the player so the player's own collider
+				// cannot be mistaken for an obstruction.
+				if (Physics.Raycast(eye, offset / distance, Mathf.Max(0.01f, distance - 0.1f),
+					RayMasks.BLOCK_SENTRY, QueryTriggerInteraction.Ignore))
+				{
+					continue;
+				}
+
+				best = candidate;
+				bestDistanceSquared = distanceSquared;
+			}
+
+			return best;
 		}
 
 		public void updateStates()
@@ -1319,6 +1655,7 @@ namespace SDG.Unturned
 
 			lastStuck = Time.time;
 			stuckSearchTimer = 0.0f;
+			ResetOffNavigationDetour();
 
 			if (player != null)
 			{
@@ -1326,6 +1663,7 @@ namespace SDG.Unturned
 			}
 
 			player = null;
+			mobileNPCTarget = null;
 			targetBarricade = null;
 			targetStructure = null;
 			targetObstructionVehicle = null;
@@ -1633,16 +1971,18 @@ namespace SDG.Unturned
 							seeker.Speed = 3.0f;// 2.75f;
 						}
 					}
-					else if (speciality == EZombieSpeciality.SPRINTER || speciality.IsDLVolatile())
+					else if (speciality == EZombieSpeciality.SPRINTER)
 					{
-						if (Provider.modeConfigData.Zombies.Slow_Movement)
-						{
-							seeker.Speed = 6.0f;// 6.25f;
-						}
-						else
-						{
-							seeker.Speed = 6.5f;// 6.25f;
-						}
+						// Primary native seeker movement, not only the off-nav
+						// collision detour. Keep Slow_Movement meaningful while
+						// making the sprinter dangerous in regular pursuit.
+						seeker.Speed = Provider.modeConfigData.Zombies.Slow_Movement
+							? 6.6f : 7.4f;
+					}
+					else if (speciality.IsDLVolatile())
+					{
+						seeker.Speed = Provider.modeConfigData.Zombies.Slow_Movement
+							? 6.0f : 6.5f;
 					}
 					else if (speciality == EZombieSpeciality.FLANKER_FRIENDLY || speciality == EZombieSpeciality.FLANKER_STALK)
 					{
@@ -1750,6 +2090,7 @@ namespace SDG.Unturned
 			lastStun = Time.time;
 			lastStuck = Time.time;
 			stuckSearchTimer = 0.0f;
+			ResetOffNavigationDetour();
 
 			cameFrom = transform.position;
 			isPulled = false;
@@ -1788,6 +2129,7 @@ namespace SDG.Unturned
 			}
 
 			player = null;
+			mobileNPCTarget = null;
 			targetBarricade = null;
 			targetStructure = null;
 			targetObstructionVehicle = null;
@@ -1804,7 +2146,10 @@ namespace SDG.Unturned
 			}
 			else if (speciality == EZombieSpeciality.SPRINTER)
 			{
-				health = (ushort) (health * 0.5f);
+				// Sprinters are now elite threats rather than fragile runners.
+				// Clamp to the native ushort health range and keep map-specific
+				// difficulty overrides downstream authoritative.
+				health = (ushort)Mathf.Clamp(Mathf.RoundToInt(health * 1.5f), 1, ushort.MaxValue);
 			}
 			else if (speciality == EZombieSpeciality.BOSS_ALL || speciality == EZombieSpeciality.BOSS_MAGMA)
 			{
@@ -1886,6 +2231,74 @@ namespace SDG.Unturned
 			// Tick once after spawn to place on ground properly.
 			needsTickForPlacement = true;
 			setTicking(true);
+		}
+
+		/// <summary>
+		/// If a sound-point hunt is blocked by a wall or corner, choose a nearby navigable
+		/// waypoint with a clear short approach. Keep investigationCenter unchanged so
+		/// the zombie resumes searching around the original sound after reaching it.
+		/// </summary>
+		private bool TryRedirectStuckPointHunt()
+		{
+			const int maxRecoveryAttempts = 3;
+			if (stuckPointRecoveryAttempts >= maxRecoveryAttempts || seeker == null || !seeker.CanMove)
+			{
+				return false;
+			}
+
+			Vector3 origin = transform.position;
+			Vector3 originalDestination = target.position;
+			Vector3 bestCandidate = Vector3.zero;
+			float bestScore = float.PositiveInfinity;
+			bool foundCandidate = false;
+			const int candidateCount = 20;
+			Vector3 rayOrigin = origin + Vector3.up * 0.75f;
+
+			for (int i = 0; i < candidateCount; ++i)
+			{
+				float angle = (Mathf.PI * 2f * i) / candidateCount;
+				float radius = (i % 2 == 0) ? 2.5f : 4.0f;
+				Vector3 candidate = origin + new Vector3(Mathf.Cos(angle) * radius, 0f, Mathf.Sin(angle) * radius);
+				if ((candidate - origin).sqrMagnitude < 4f || !LevelNavigation.checkNavigation(candidate))
+				{
+					continue;
+				}
+
+				Vector3 candidateRayPoint = candidate + Vector3.up * 0.75f;
+				if (Physics.Linecast(rayOrigin, candidateRayPoint, RayMasks.BLOCK_COLLISION, QueryTriggerInteraction.Ignore))
+				{
+					continue;
+				}
+
+				float distanceToSound = (candidate - originalDestination).sqrMagnitude;
+				float distanceFromZombie = (candidate - origin).sqrMagnitude;
+				float score = distanceToSound + distanceFromZombie * 0.15f;
+				if (score < bestScore)
+				{
+					bestScore = score;
+					bestCandidate = candidate;
+					foundCandidate = true;
+				}
+			}
+
+			if (!foundCandidate)
+			{
+				return false;
+			}
+
+			++stuckPointRecoveryAttempts;
+			target.position = bestCandidate;
+			lastHunted = Time.time;
+			lastStuck = Time.time;
+			stuckSearchTimer = 0f;
+			isMoving = false;
+			isStuck = false;
+			seeker.CanSearch = true;
+			seeker.CanMove = true;
+			setTicking(true);
+			Debug.Log("[Zombie] Redirected stuck sound investigation to a nearby navigable waypoint (attempt "
+				+ stuckPointRecoveryAttempts + "/" + maxRecoveryAttempts + ").", this);
+			return true;
 		}
 
 		/// <summary>
@@ -2004,6 +2417,73 @@ namespace SDG.Unturned
 				return;
 			}
 
+			// Nearby player/NPC acquisition is now done by the shared,
+			// time-budgeted zombie scan. A player-only check on every tick
+			// would override a closer visible NPC during investigation and
+			// violate equal target priority. Do not duplicate the full
+			// multi-actor scan on every zombie's movement frame.
+
+			// Pause briefly between search legs, then sweep nearby points around the
+			// original sound location instead of standing still for the whole investigation.
+			if (isInvestigationIdle)
+			{
+				if (Time.time < investigationIdleUntil)
+				{
+					return;
+				}
+
+				isInvestigationIdle = false;
+				if (isInvestigationFinalAlert)
+				{
+					isInvestigationFinalAlert = false;
+					investigationWandersRemaining = 0;
+					// A path must exist in the original native navigation before
+					// returning. Never teleport across regions or floors.
+					if (LevelNavigation.checkNavigation(investigationHome)
+						&& (investigationHome - transform.position).sqrMagnitude > 2.25f)
+					{
+						alert(investigationHome, false);
+						isReturningToSpawn = isHunting && huntType == EHuntType.POINT;
+					}
+					else
+						setTicking(false);
+					return;
+				}
+				if (Time.time < investigationUntil && investigationWandersRemaining > 0)
+				{
+					for (int attempt = 0; attempt < 24; ++attempt)
+					{
+						float angle = Random.value * Mathf.PI * 2.0f;
+						float distance = Random.Range(2.5f, INVESTIGATION_WANDER_RADIUS);
+						Vector3 searchPoint = investigationCenter + new Vector3(Mathf.Cos(angle) * distance, 0.0f, Mathf.Sin(angle) * distance);
+						// The sweep is LOCAL to the sound, never a long walk
+						// from a stuck point to a guessed area across the POI.
+						if ((investigationCenter - transform.position).sqrMagnitude > INVESTIGATION_WANDER_RADIUS * INVESTIGATION_WANDER_RADIUS
+							|| (searchPoint - transform.position).sqrMagnitude < 9.0f
+							|| !LevelNavigation.checkNavigation(searchPoint))
+						{
+							continue;
+						}
+
+						--investigationWandersRemaining;
+						isInvestigationWanderTarget = true;
+						alert(searchPoint, false);
+						isInvestigationWanderTarget = false;
+						return;
+					}
+				}
+
+				// A noise does not command a zombie to run to a random spawn
+				// somewhere else in its POI. End the bounded local sweep at
+				// the sound site and resume vanilla idle/normal acquisition.
+				investigationWandersRemaining = 0;
+				isInvestigationFinalAlert = true;
+				isInvestigationIdle = true;
+				investigationIdleUntil = Time.time + 30f;
+				setTicking(true);
+				return;
+			}
+
 			undergroundTestTimer -= delta;
 			if (undergroundTestTimer < 0.0f)
 			{
@@ -2018,17 +2498,56 @@ namespace SDG.Unturned
 
 			if (huntType == EHuntType.PLAYER)
 			{
-				if (player == null)
+				if (player == null && mobileNPCTarget == null)
 				{
+					// The player reference can disappear when a player disconnects or is
+					// removed from the world. Preserve the last pursuit destination and
+					// investigate it instead of immediately abandoning the hunt.
+					Vector3 lastKnownPosition = target.position;
+					if (!LevelNavigation.checkNavigation(lastKnownPosition))
+					{
+						lastKnownPosition = transform.position;
+					}
+
 					stop();
+					if ((lastKnownPosition - transform.position).sqrMagnitude > 1.0f)
+					{
+						alert(lastKnownPosition, false);
+					}
+					else
+					{
+						setTicking(false);
+					}
 					return;
 				}
 			}
 			else if (huntType == EHuntType.POINT)
 			{
-				if ((!isMoving || isStuck) && Time.time - lastHunted > 3f)
+				if (isStuck && Time.time - lastHunted > 2.0f && TryRedirectStuckPointHunt())
 				{
+					return;
+				}
+
+				if ((!isMoving || isStuck) && Time.time - lastHunted > 4f)
+				{
+					bool wasReturningToSpawn = isReturningToSpawn;
 					stop();
+					if (wasReturningToSpawn)
+					{
+						isReturningToSpawn = false;
+					}
+					else if (Time.time < investigationUntil
+						&& investigationWandersRemaining > 0
+						&& (investigationCenter - transform.position).sqrMagnitude
+							<= INVESTIGATION_WANDER_RADIUS * INVESTIGATION_WANDER_RADIUS)
+					{
+						// Only sweep the place we actually reached. A failed
+						// long-range route resumes vanilla idle instead of
+						// running to random places on the other side of a POI.
+						isInvestigationIdle = true;
+						investigationIdleUntil = Time.time + Random.Range(0.35f, 0.8f);
+						setTicking(true);
+					}
 					return;
 				}
 			}
@@ -2040,11 +2559,32 @@ namespace SDG.Unturned
 					leave(false);
 					return;
 				}
-				else if (player.movement.nav == 255 || (player.stance.stance == EPlayerStance.SWIM && !SDG.Framework.Water.WaterUtility.isPointUnderwater(transform.position)))
+				else if (player.stance.stance == EPlayerStance.SWIM
+					&& !SDG.Framework.Water.WaterUtility.isPointUnderwater(transform.position))
 				{
+					// Retain the vanilla unreachable-swimmer escape. However, a player
+					// walking outside navigation bounds (nav == 255) is NOT a reason
+					// to abandon an already acquired live pursuit. The zombie's
+					// pathfinder may still fail to find a route; never teleport it.
 					leave(true);
 					return;
 				}
+			}
+
+			if (mobileNPCTarget != null && (mobileNPCTarget.IsDead || !mobileNPCTarget.gameObject.activeInHierarchy))
+			{
+				Vector3 lastKnownPosition = target.position;
+				stop();
+				if (LevelNavigation.checkNavigation(lastKnownPosition)
+					&& (lastKnownPosition - transform.position).sqrMagnitude > 1.0f)
+				{
+					alert(lastKnownPosition, false);
+				}
+				else
+				{
+					setTicking(false);
+				}
+				return;
 			}
 
 			if (targetObstructionVehicle != null)
@@ -2298,6 +2838,13 @@ namespace SDG.Unturned
 					}
 				}
 			}
+			else if (mobileNPCTarget != null)
+			{
+				target.position = mobileNPCTarget.transform.position;
+				sqrHorizontalDistanceFromTarget = MathfEx.HorizontalDistanceSquared(target.position, transform.position);
+				verticalDistanceFromTarget = Mathf.Abs(target.position.y - transform.position.y);
+				seeker.CanTurn = true;
+			}
 			else
 			{
 				sqrHorizontalDistanceFromTarget = MathfEx.HorizontalDistanceSquared(target.position, transform.position);
@@ -2310,7 +2857,9 @@ namespace SDG.Unturned
 
 			if (!isWandering)
 			{
-				if (sqrHorizontalDistanceFromTarget > 4096 && (player == null || !zombieRegion.HasInfiniteAgroRange))
+				// Keep player targets across region boundaries and long distances. Non-player targets
+				// retain the vanilla leash so zombies do not chase stale objects indefinitely.
+				if (sqrHorizontalDistanceFromTarget > 4096 && player == null && mobileNPCTarget == null && !zombieRegion.HasInfiniteAgroRange)
 				{
 					leave(false);
 
@@ -2318,7 +2867,7 @@ namespace SDG.Unturned
 				}
 			}
 
-			if (player != null || targetBarricade != null || targetStructure != null || targetObstructionVehicle != null || targetPassengerVehicle != null || targetObject != null)
+			if (player != null || mobileNPCTarget != null || targetBarricade != null || targetStructure != null || targetObstructionVehicle != null || targetPassengerVehicle != null || targetObject != null)
 			{
 				if (player != null && Time.time - lastStartle > specialStartleDelay && Time.time - lastAttack > specialAttackDelay && Time.time - lastSpecial > specialUseDelay)
 				{
@@ -2672,6 +3221,38 @@ namespace SDG.Unturned
 
 									player.life.askInfect((byte) (damage / 3 * (1f - (player.skills.mastery((int) EPlayerSpeciality.DEFENSE, (int) EPlayerDefense.IMMUNITY) * 0.5f))));
 								}
+								else if (mobileNPCTarget != null && !mobileNPCTarget.IsDead)
+								{
+									// The same animation timing/damage calculation as a
+									// native Player swipe applies, but never debit health
+									// based solely on an old position across a wall.
+									Vector3 npcPosition = mobileNPCTarget.transform.position;
+									Vector3 hitPoint = npcPosition + Vector3.up * 1.05f;
+									Vector3 strikeOrigin = transform.position + Vector3.up * 1.1f;
+									Vector3 offset = hitPoint - strikeOrigin;
+									Vector3 horizontal = npcPosition - transform.position;
+									horizontal.y = 0f;
+									float strikeDistance = offset.magnitude;
+									bool inRealReach = horizontal.sqrMagnitude <= GetHorizontalAttackRangeSquared()
+										&& Mathf.Abs(npcPosition.y - transform.position.y) < GetVerticalAttackRange();
+									if (damage > 0 && inRealReach && strikeDistance > 0.01f)
+									{
+										Vector3 heading = offset / strikeDistance;
+										// If the first obstruction is the NPC's own
+										// physical hitbox, allow the swipe; terrain and
+										// solid objects remain effective protection.
+										bool blocked = Physics.Raycast(strikeOrigin, heading,
+											out RaycastHit obstruction, strikeDistance,
+											RayMasks.BLOCK_SENTRY, QueryTriggerInteraction.Ignore)
+											&& obstruction.transform != mobileNPCTarget.transform
+											&& !obstruction.transform.IsChildOf(mobileNPCTarget.transform);
+										if (!blocked)
+										{
+											mobileNPCTarget.ApplyValidatedWeaponImpactServer(
+												damage, hitPoint, heading, transform, false);
+										}
+									}
+								}
 							}
 						}
 						else
@@ -2706,9 +3287,243 @@ namespace SDG.Unturned
 			if (seeker != null)
 			{
 				UnityEngine.Profiling.Profiler.BeginSample("AIPath");
-				seeker.Move(delta);
+				if (!TryStepPursuitBeyondNavigationOnOpenGround(delta))
+					seeker.Move(delta);
 				UnityEngine.Profiling.Profiler.EndSample();
 			}
+		}
+
+		/// <summary>
+		/// Collision-checked short pursuit outside the navigation graph. Uses a
+		/// short-lived local corner waypoint when direct approach is blocked.
+		/// Never teleports, bypasses solid objects or treats a route as navigable
+		/// merely because a steering direction could be calculated.
+		/// </summary>
+		private bool TryStepPursuitBeyondNavigationOnOpenGround(float delta)
+		{
+			if (!Provider.isServer || isDead || isStunned || isLeaving || seeker == null
+				|| !seeker.CanMove || !isHunting || isReturningToSpawn
+				|| huntType != EHuntType.PLAYER || delta <= 0f)
+				return false;
+
+			Vector3 destination;
+			if (player != null && player.life != null && !player.life.isDead)
+				destination = player.transform.position;
+			else if (mobileNPCTarget != null && !mobileNPCTarget.IsDead)
+				destination = mobileNPCTarget.transform.position;
+			else
+				return false;
+			// POINT sound investigations always remain on vanilla seeker.Move.
+			// This off-nav direct-controller/side-detour was only meant to
+			// preserve a living pursuit beyond POI bounds, and must not
+			// steer gunshot/explosion investigations in unrelated directions.
+
+			// Return to native pathfinding only when BOTH pursuer and target
+			// are within a navigable area. A player reentering a POI should
+			// not strand a zombie that is still standing outside its nav mesh.
+			if (LevelNavigation.checkNavigation(destination)
+				&& LevelNavigation.checkNavigation(transform.position))
+			{
+				offNavDetourUntil = 0f;
+				offNavStallCount = 0;
+				return false;
+			}
+
+			Vector3 offset = destination - transform.position;
+			Vector3 horizontal = new Vector3(offset.x, 0f, offset.z);
+			float range = horizontal.magnitude;
+			// Longer off-nav pursuit is allowed ONLY for an already-acquired
+			// living player/NPC across open, grounded terrain. Investigation
+			// POINT clues remain bounded to 24m and obstacles at longer range
+			// always defer to genuine native A* (no imaginary detours).
+			const float shortRangeDetourLimit = 24f;
+			const float openGroundPursuitLimit = 64f;
+			bool hasLivingActor = (player != null && !player.life.isDead)
+				|| (mobileNPCTarget != null && !mobileNPCTarget.IsDead);
+			if (range < 1.9f || range > (hasLivingActor
+					? openGroundPursuitLimit : shortRangeDetourLimit)
+				|| Mathf.Abs(offset.y) > 2.5f)
+				return false;
+
+			CharacterController controller = GetComponent<CharacterController>();
+			if (controller == null || !controller.enabled || !controller.isGrounded)
+				return false;
+
+			Vector3 heading = horizontal / range;
+			// Direct motion always wins when a segment clears: no forced "flank"
+			// delay that makes zombies stupid after the obstruction disappears.
+			// Check only the NEXT short stretch. A remote fence 30m away
+			// should not prematurely trigger local corner navigation here,
+			// and the movement is physically revalidated on every tick.
+			bool directClear = HasOpenOffNavApproach(heading,
+				Mathf.Min(Mathf.Max(0.1f, range - 1.15f), 3.0f));
+			if (directClear)
+			{
+				offNavDetourUntil = 0f;
+				offNavStallCount = 0;
+			}
+			else
+			{
+				// No claim of far-ranging obstacle navigation: beyond the
+				// bounded 24m corner planner a blocked approach is handed
+				// back to the native seeker, not pushed through collision.
+				if (range > shortRangeDetourLimit)
+					return false;
+				// Never chase a freshly moved/teleported target along a stale detour.
+				if (offNavDetourUntil > Time.time
+					&& (destination - offNavDetourTargetAtSelection).sqrMagnitude > 36f)
+				{
+					offNavDetourUntil = 0f;
+					offNavStallCount = 0;
+					offNavNextDetourScanAt = 0f;
+				}
+
+				Vector3 towardsWaypoint = offNavDetourWaypoint - transform.position;
+				towardsWaypoint.y = 0f;
+				if (Time.time >= offNavDetourUntil || towardsWaypoint.sqrMagnitude < 0.81f)
+				{
+					offNavDetourUntil = 0f;
+					// Three failed detours trigger a six-second fallback to
+					// native routing; afterward geometry may be reconsidered.
+					if (offNavStallCount >= 3)
+					{
+						if (Time.time < offNavNextDetourScanAt)
+							return false;
+						offNavStallCount = 0;
+					}
+					if (Time.time < offNavNextDetourScanAt
+						|| !TryChooseNearbyOffNavDetour(destination, heading))
+						return false;
+					towardsWaypoint = offNavDetourWaypoint - transform.position;
+					towardsWaypoint.y = 0f;
+				}
+				if (towardsWaypoint.sqrMagnitude < 0.04f)
+					return false;
+				heading = towardsWaypoint.normalized;
+				// Revalidate every step of the cached route; a new structure or
+				// moving vehicle can obstruct the segment after selection.
+				if (!HasOpenOffNavApproach(heading, Mathf.Min(1.2f,
+					towardsWaypoint.magnitude)))
+				{
+					offNavDetourUntil = 0f;
+					return false;
+				}
+			}
+
+			float seconds = Mathf.Clamp(delta, 0f, 0.1f);
+			float speed = speciality == EZombieSpeciality.SPRINTER
+                ? (Provider.modeConfigData.Zombies.Slow_Movement ? 6.6f : 7.4f)
+				: isMega ? 4.6f : speciality == EZombieSpeciality.CRAWLER ? 2.0f : 2.7f;
+			float step = Mathf.Min(Mathf.Max(0f, range - 1.9f), seconds * speed);
+			if (step <= 0f || !CanStepOnOffNavGround(heading, step))
+				return false;
+
+			Vector3 positionBefore = transform.position;
+			CollisionFlags flags = controller.Move(heading * step + Vector3.down * 0.12f);
+			Vector3 actual = transform.position - positionBefore;
+			actual.y = 0f;
+			if (actual.sqrMagnitude >= 0.0001f)
+			{
+				transform.rotation = Quaternion.RotateTowards(transform.rotation,
+					Quaternion.LookRotation(heading), 450f * seconds);
+			}
+			if (Time.time >= offNavNextProgressCheckAt)
+			{
+				// Don't keep selecting the same blocked side corridor forever.
+				// Native A* gets a chance after three genuinely stalled detours.
+				if (!directClear && (transform.position - offNavLastProgressPosition).sqrMagnitude < 0.16f)
+				{
+					offNavDetourUntil = 0f;
+					offNavStallCount = Mathf.Min(3, offNavStallCount + 1);
+					if (offNavStallCount == 3)
+						offNavNextDetourScanAt = Time.time + 6f;
+				}
+				else if ((flags & CollisionFlags.Sides) == 0)
+				{
+					offNavStallCount = 0;
+				}
+				offNavLastProgressPosition = transform.position;
+				offNavNextProgressCheckAt = Time.time + 0.8f;
+			}
+			return true;
+		}
+
+		/// <summary>
+		/// Four bounded alternatives (±55°, ±80°), checked at most once per
+		/// 0.65 seconds. The candidate is a physical intermediate waypoint,
+		/// NOT a fabricated path around walls, through doors or over cliffs.
+		/// </summary>
+		private bool TryChooseNearbyOffNavDetour(Vector3 targetPosition, Vector3 direct)
+		{
+			offNavNextDetourScanAt = Time.time + 0.65f;
+			float bestScore = float.PositiveInfinity;
+			bool found = false;
+			Vector3 bestWaypoint = Vector3.zero;
+			for (int index = 0; index < 4; ++index)
+			{
+				float angle = (index < 2 ? 55f : 80f) * (index % 2 == 0 ? -1f : 1f);
+				Vector3 direction = Quaternion.Euler(0f, angle, 0f) * direct;
+				const float probeDistance = 2.5f;
+				if (!HasOpenOffNavApproach(direction, probeDistance)
+					|| !CanStepOnOffNavGround(direction, probeDistance))
+					continue;
+
+				Vector3 waypoint = transform.position + direction * probeDistance;
+				float score = (targetPosition - waypoint).sqrMagnitude;
+				if (score < bestScore)
+				{
+					bestScore = score;
+					bestWaypoint = waypoint;
+					found = true;
+				}
+			}
+			if (!found)
+				return false;
+			offNavDetourWaypoint = bestWaypoint;
+			offNavDetourTargetAtSelection = targetPosition;
+			offNavDetourUntil = Time.time + 2f;
+			offNavLastProgressPosition = transform.position;
+			offNavNextProgressCheckAt = Time.time + 0.8f;
+			return true;
+		}
+
+		private void ResetOffNavigationDetour()
+		{
+			offNavDetourWaypoint = Vector3.zero;
+			offNavDetourTargetAtSelection = Vector3.zero;
+			offNavLastProgressPosition = transform.position;
+			offNavDetourUntil = 0f;
+			offNavNextDetourScanAt = 0f;
+			offNavNextProgressCheckAt = 0f;
+			offNavStallCount = 0;
+		}
+
+		private bool HasOpenOffNavApproach(Vector3 heading, float distance)
+		{
+			if (distance <= 0f)
+				return false;
+			Vector3 rayOrigin = transform.position + Vector3.up * 0.95f;
+			return !Physics.Raycast(rayOrigin, heading,
+				Mathf.Max(0.1f, distance), RayMasks.BLOCK_COLLISION,
+				QueryTriggerInteraction.Ignore);
+		}
+
+		private bool CanStepOnOffNavGround(Vector3 heading, float distance)
+		{
+			Vector3 probe = transform.position + heading * Mathf.Max(0.8f, distance)
+				+ Vector3.up * 1.2f;
+			if (!Physics.Raycast(probe, Vector3.down, out RaycastHit ground, 2.8f,
+				RayMasks.BLOCK_COLLISION, QueryTriggerInteraction.Ignore)
+				|| ground.collider == null
+				|| ground.collider.GetComponentInParent<Player>() != null
+				|| ground.collider.GetComponentInParent<Zombie>() != null
+				|| ground.collider.GetComponentInParent<MobileNPCHumanoidVitals>() != null
+				|| Vector3.Angle(ground.normal, Vector3.up) > 38f
+				|| Mathf.Abs(ground.point.y - transform.position.y) > 0.65f
+				|| !Level.checkSafeIncludingClipVolumes(ground.point)
+				|| SDG.Framework.Water.WaterUtility.isPointUnderwater(ground.point))
+				return false;
+			return true;
 		}
 
 		/// <summary>
@@ -2729,16 +3544,26 @@ namespace SDG.Unturned
 			{
 				if (!isUpdated)
 				{
-					if (Mathf.Abs(lastUpdatedPos.x - transform.position.x) > Provider.UPDATE_DISTANCE || Mathf.Abs(lastUpdatedPos.y - transform.position.y) > Provider.UPDATE_DISTANCE || Mathf.Abs(lastUpdatedPos.z - transform.position.z) > Provider.UPDATE_DISTANCE || Mathf.Abs(lastUpdatedAngle - transform.rotation.eulerAngles.y) > 1)
+					bool hasMoved = Mathf.Abs(lastUpdatedPos.x - transform.position.x) > Provider.UPDATE_DISTANCE
+						|| Mathf.Abs(lastUpdatedPos.y - transform.position.y) > Provider.UPDATE_DISTANCE
+						|| Mathf.Abs(lastUpdatedPos.z - transform.position.z) > Provider.UPDATE_DISTANCE;
+					bool hasRotated = Mathf.Abs(lastUpdatedAngle - transform.rotation.eulerAngles.y) > 1;
+
+					if (hasMoved || hasRotated)
 					{
 						lastUpdatedPos = transform.position;
 						lastUpdatedAngle = transform.rotation.eulerAngles.y;
 
 						isUpdated = true;
 						zombieRegion.updates++;
+					}
 
+					// Rotation alone is not progress. Previously a zombie turning against
+					// a wall cleared isStuck every network update, preventing the point-hunt
+					// recovery timer from ever selecting another investigation waypoint.
+					if (hasMoved)
+					{
 						isStuck = false;
-
 						lastStuck = Time.time;
 						stuckSearchTimer = 0.0f;
 					}
@@ -2766,6 +3591,8 @@ namespace SDG.Unturned
 					if (!isLeaving && ZombieManager.canSpareWanderer)
 					{
 						float angle = Random.value * Mathf.PI * 2.0f;
+						// Preserve vanilla minor wandering once the zombie is
+						// no longer actively investigating a disturbance.
 						float dist = Random.Range(0.5f, 1.0f);
 
 						isWandering = true;
@@ -3296,6 +4123,9 @@ namespace SDG.Unturned
 			if (Provider.isServer)
 			{
 				isHunting = false;
+				// A destroyed zombie must never remain in the manager's per-frame tick list.
+				// isHunting can already be false while the zombie is still ticking for placement.
+				setTicking(false);
 			}
 
 			if (!Dedicator.IsDedicatedServer)

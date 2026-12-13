@@ -60,6 +60,9 @@ namespace SDG.Unturned
 
 		public static int wanderingCount;
 		private static int tickIndex;
+		private static float nextMobileNPCTargetScan;
+		private const float MOBILE_NPC_TARGET_SCAN_INTERVAL = 0.35f;
+		private static bool hasWarnedMissingTickZombie;
 		private static List<Zombie> _tickingZombies;
 		public static List<Zombie> tickingZombies => _tickingZombies;
 
@@ -1180,6 +1183,19 @@ namespace SDG.Unturned
 					int serverMaxZombies = Mathf.CeilToInt(levelSpawnpoints.Count * Provider.modeConfigData.Zombies.Spawn_Chance);
 					int flagMaxZombies = LevelNavigation.flagData[bound].maxZombies;
 					regionMaxZombies = Mathf.Min(flagMaxZombies, serverMaxZombies);
+					// Larger ambient hordes need a viable regional population.
+					// Raise the initial survival population only where the map
+					// already authors enough valid spawnpoints. Never duplicate a
+					// spawnpoint or override a disabled zombie-spawn region.
+					if (UseExtraZombiePopulation
+						&& Level.info.type == ELevelType.SURVIVAL
+						&& LevelNavigation.flagData[bound].spawnZombies
+						&& regionMaxZombies > 0)
+					{
+						int hordeCapacity = Mathf.Min(eligibleSpawnpoints.Count,
+							LightingManager.isFullMoon ? 40 : 30);
+						regionMaxZombies = Mathf.Max(regionMaxZombies, hordeCapacity);
+					}
 					regionMaxBossZombies = LevelNavigation.flagData[bound].maxBossZombies;
 				}
 
@@ -1445,15 +1461,83 @@ namespace SDG.Unturned
 			}
 		}
 
+		// Single-player streaming follows actual nearby zombie *positions*,
+		// not solely their original LevelNavigation spawn bound. Otherwise an
+		// actor still visible to the player can vanish the instant the player
+		// crosses a POI border or the hunt changes briefly to another state.
+		// This is intentionally NOT a client network subscription protocol.
+		private const float RETAIN_NEARBY_ZOMBIE_DISTANCE_SQR = 48f * 48f;
+		private const float RETAIN_ACTIVE_HUNTER_DISTANCE_SQR = 112f * 112f;
+		private static bool ShouldRetainZombieRegionForLocalPlayer(int bound)
+		{
+			if (!Provider.isServer || Dedicator.IsDedicatedServer
+				|| regions == null || bound < 0 || bound >= regions.Length
+				|| regions[bound] == null || regions[bound].zombies == null)
+				return false;
+			Player localPlayer = Player.LocalPlayer;
+			if (localPlayer == null || localPlayer.life == null
+				|| !localPlayer.life.IsAlive)
+				return false;
+
+			Vector3 playerPosition = localPlayer.transform.position;
+			foreach (Zombie zombie in regions[bound].zombies)
+			{
+				if (zombie == null || zombie.isDead)
+					continue;
+				float distanceSqr = (zombie.transform.position - playerPosition).sqrMagnitude;
+				// Allow a genuinely active chase farther than the visible nearby
+				// bubble, but don't retain a lost/off-map zombie forever.
+				if (distanceSqr <= RETAIN_NEARBY_ZOMBIE_DISTANCE_SQR
+					|| (zombie.isHunting && distanceSqr <= RETAIN_ACTIVE_HUNTER_DISTANCE_SQR))
+					return true;
+			}
+			return false;
+		}
+
+		private static float nextAbandonedPursuitRegionSweep;
+		private static void PruneInactivePursuitRegionsServer()
+		{
+			if (!Provider.isServer || Dedicator.IsDedicatedServer
+				|| regions == null || Time.time < nextAbandonedPursuitRegionSweep)
+				return;
+			nextAbandonedPursuitRegionSweep = Time.time + 3f;
+			for (int i = 0; i < regions.Length; i++)
+			{
+				ZombieRegion region = regions[i];
+				if (region == null || !region.isNetworked
+					|| region.PlayerCountInRegion > 0
+					|| ShouldRetainZombieRegionForLocalPlayer(i))
+					continue;
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+				Debug.Log("[ZMB-01] Unloading distant inactive zombie home bound " + i);
+#endif
+				region.destroy();
+				region.isNetworked = false;
+			}
+		}
+
 		private void onBoundUpdated(Player player, byte oldBound, byte newBound)
 		{
 			if (player.channel.IsLocalPlayer)
 			{
 				if (LevelNavigation.checkSafe(oldBound) && regions[oldBound].isNetworked)
 				{
-					regions[oldBound].destroy();
-
-					regions[oldBound].isNetworked = false;
+					// Local-region destruction removes every zombie in the
+					// ORIGINAL spawn bound, even if some are physically beside us
+					// outside that POI. Keep local visible actors and active hunters;
+					// the periodic sweep unloads once all are sufficiently distant.
+					if (!Provider.isServer || !ShouldRetainZombieRegionForLocalPlayer(oldBound))
+					{
+						regions[oldBound].destroy();
+						regions[oldBound].isNetworked = false;
+					}
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+					else
+					{
+						Debug.Log("[ZMB-01] Retained bound " + oldBound
+							+ " after player entered " + newBound);
+					}
+#endif
 				}
 			}
 
@@ -1476,9 +1560,22 @@ namespace SDG.Unturned
 					{
 						if (player.channel.IsLocalPlayer)
 						{
-							generateZombies(newBound);
-
-							regions[newBound].isNetworked = true;
+							// A pursuit may have kept this region alive after the
+							// player left it. Its list still contains the ORIGINAL
+							// zombies with their immutable bound/id. Regenerating here
+							// can reset alive counts or spawn duplicate actors.
+							if (!regions[newBound].isNetworked)
+							{
+								generateZombies(newBound);
+								regions[newBound].isNetworked = true;
+							}
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+							else
+							{
+								Debug.Log("[ZMB-01] Reused bound " + newBound
+									+ " without resetting existing zombie identities");
+							}
+#endif
 						}
 						else
 						{
@@ -1548,6 +1645,10 @@ namespace SDG.Unturned
 				AllZombies = new List<Zombie>();
 
 				respawnZombiesBound = 0;
+				nextHordeRespawnEventAt = Time.time + HORDE_RESPAWN_EVENT_INTERVAL;
+				pendingHordeRespawns = 0;
+				pendingHordeBound = -1;
+				hordeUsedSpawnpoints.Clear();
 
 				_waveReady = false;
 				_waveIndex = 0;
@@ -1701,12 +1802,377 @@ namespace SDG.Unturned
 			}
 		}
 
+		/// <summary>
+		/// Compatibility for earlier custom NPC call sites. Vanilla Unturned
+		/// already owns acoustic alerts through AlertTool.alert(position,
+		/// radius), which respects authored sound radius, navigation regions,
+		/// startle state, and existing pursuit precedence. NEVER dispatch a
+		/// second global AllZombies point-alert pass: that replaced native
+		/// targets and sent zombies away from genuine gunshots/explosions.
+		/// </summary>
+		public static void alertZombiesToNoise(Vector3 position, float radius)
+		{
+			if (!Provider.isServer || !Level.isLoaded
+				|| float.IsNaN(radius) || float.IsInfinity(radius) || radius <= 0f
+				|| float.IsNaN(position.x) || float.IsInfinity(position.x)
+				|| float.IsNaN(position.y) || float.IsInfinity(position.y)
+				|| float.IsNaN(position.z) || float.IsInfinity(position.z))
+				return;
+
+			AlertTool.alert(position, radius);
+		}
+
+		// Ambient migration and horde formation are server-authoritative. They reuse the
+		// existing zombie pathfinder and never move a zombie by teleporting it.
+		// A horde event revives only dead, preallocated native zombie slots.
+		// No extra scene objects, region IDs or network representations.
+		private static float nextHordeRespawnEventAt;
+		private const float HORDE_RESPAWN_EVENT_INTERVAL = 180f;
+		private const int HORDE_RESPAWN_MAX_PER_TICK = 2;
+		private static int pendingHordeRespawns;
+		private static int pendingHordeBound = -1;
+		private static int pendingHordeSpawnCursor;
+		private static int pendingHordeZombieCursor;
+		private static Vector3 pendingHordeAnchor;
+		private const float HORDE_SPAWN_CLUSTER_RADIUS_SQR = 40f * 40f;
+		private static readonly HashSet<int> hordeUsedSpawnpoints = new HashSet<int>();
+		// Reused preflight workspace. A cluster of individually valid points
+		// is not a 20-zombie horde if those points overlap by <3m.
+		private static readonly List<Vector3> hordePreflightPositions = new List<Vector3>(30);
+		private static float nextAmbientHordeUpdate;
+		private const float AMBIENT_HORDE_UPDATE_INTERVAL = 8.0f;
+		private const float AMBIENT_HORDE_SEARCH_RADIUS = 32.0f;
+		private const float AMBIENT_HORDE_MIN_TRAVEL_DISTANCE = 38.0f;
+		private const float AMBIENT_HORDE_MAX_TRAVEL_DISTANCE = 78.0f;
+		private const int AMBIENT_HORDE_MIN_SIZE = 10;
+		private const int AMBIENT_HORDE_MAX_SIZE = 20;
+
+		private static void UpdateAmbientHordes()
+		{
+			if (!Provider.isServer || Level.info.type == ELevelType.HORDE || regions == null || regions.Length == 0 || AllZombies == null || AllZombies.Count < AMBIENT_HORDE_MIN_SIZE)
+			{
+				return;
+			}
+
+			if (Time.time < nextAmbientHordeUpdate)
+			{
+				return;
+			}
+
+			nextAmbientHordeUpdate = Time.time + AMBIENT_HORDE_UPDATE_INTERVAL;
+
+			// Randomize the starting point so the same region is not always favored.
+			int startIndex = Random.Range(0, AllZombies.Count);
+			Zombie leader = null;
+			for (int offset = 0; offset < AllZombies.Count; ++offset)
+			{
+				Zombie candidate = AllZombies[(startIndex + offset) % AllZombies.Count];
+				if (candidate == null || candidate.isDead || candidate.isHunting || candidate.isIdleAfterInvestigation || candidate.bound >= regions.Length)
+				{
+					continue;
+				}
+
+				// Do not pull zombies away from a player or from a special encounter.
+				if (regions[candidate.bound] == null || regions[candidate.bound].PlayerCountInRegion <= 0)
+				{
+					continue;
+				}
+
+				leader = candidate;
+				break;
+			}
+
+			if (leader == null)
+			{
+				return;
+			}
+
+			Vector3 destination = leader.transform.position;
+			bool foundDestination = false;
+			for (int attempt = 0; attempt < 8; ++attempt)
+			{
+				float angle = Random.value * Mathf.PI * 2.0f;
+				float distance = Random.Range(AMBIENT_HORDE_MIN_TRAVEL_DISTANCE, AMBIENT_HORDE_MAX_TRAVEL_DISTANCE);
+				Vector3 candidatePoint = leader.transform.position + new Vector3(Mathf.Cos(angle) * distance, 0.0f, Mathf.Sin(angle) * distance);
+				if (LevelNavigation.checkNavigation(candidatePoint))
+				{
+					destination = candidatePoint;
+					foundDestination = true;
+					break;
+				}
+			}
+
+			if (!foundDestination)
+			{
+				return;
+			}
+
+			int minimumHordeSize = LightingManager.isFullMoon ? 20 : AMBIENT_HORDE_MIN_SIZE;
+			int maximumHordeSize = LightingManager.isFullMoon ? 30 : AMBIENT_HORDE_MAX_SIZE;
+			// Use real idle regional population, never synthetic extra spawns.
+			int availableMembers = 0;
+			float memberRadiusSquared = AMBIENT_HORDE_SEARCH_RADIUS * AMBIENT_HORDE_SEARCH_RADIUS;
+			for (int offset = 0; offset < AllZombies.Count; ++offset)
+			{
+				Zombie candidate = AllZombies[(startIndex + offset) % AllZombies.Count];
+				if (candidate != null && !candidate.isDead && !candidate.isHunting
+					&& !candidate.isIdleAfterInvestigation && candidate.bound == leader.bound
+					&& (candidate.transform.position - leader.transform.position).sqrMagnitude <= memberRadiusSquared)
+					++availableMembers;
+			}
+			if (availableMembers < minimumHordeSize)
+				return;
+
+			int alerted = 0;
+			int maxHordeSize = Random.Range(minimumHordeSize, maximumHordeSize + 1);
+			float groupRadiusSquared = AMBIENT_HORDE_SEARCH_RADIUS * AMBIENT_HORDE_SEARCH_RADIUS;
+			// The same destination makes the group converge naturally; pathfinding remains
+			// responsible for routing around buildings and terrain.
+			for (int offset = 0; offset < AllZombies.Count && alerted < maxHordeSize; ++offset)
+			{
+				Zombie member = AllZombies[(startIndex + offset) % AllZombies.Count];
+				if (member == null || member.isDead || member.isHunting || member.isIdleAfterInvestigation || member.bound != leader.bound)
+				{
+					continue;
+				}
+
+				if ((member.transform.position - leader.transform.position).sqrMagnitude > groupRadiusSquared)
+				{
+					continue;
+				}
+
+				member.alert(destination, false);
+				++alerted;
+			}
+		}
+
+		/// <summary>
+		/// Conservative survival spawning (singleplayer or server), and only
+		/// through preallocated dead zombie slots with authored spawnpoints.
+		/// Never bypass beacon, boss, safezone, regional or network registration.
+		/// </summary>
+		// Validate that a local authored cluster can actually sustain the
+		// requested event size before scheduling any native respawns.
+		private static int CountHordeClusterCapacity(int bound, int anchorIndex, int maximum)
+		{
+			List<ZombieSpawnpoint> points = LevelZombies.zombies[bound];
+			ZombieRegion region = regions[bound];
+			if (points == null || anchorIndex < 0 || anchorIndex >= points.Count)
+				return 0;
+			Vector3 center = points[anchorIndex].point;
+			hordePreflightPositions.Clear();
+			int valid = 0;
+			for (int index = 0; index < points.Count; ++index)
+			{
+				ZombieSpawnpoint spawn = points[index];
+				if ((spawn.point - center).sqrMagnitude > HORDE_SPAWN_CLUSTER_RADIUS_SQR
+					|| !SafezoneManager.checkPointValid(spawn.point)
+					|| !LevelNavigation.checkNavigation(spawn.point)
+					|| spawn.type >= LevelZombies.tables.Count
+					|| LevelZombies.tables[spawn.type] == null
+					|| LevelZombies.tables[spawn.type].isMega)
+					continue;
+				bool blocked = false;
+				if (Provider.clients != null)
+					foreach (SteamPlayer client in Provider.clients)
+					{
+						Player player = client != null ? client.player : null;
+						if (player != null && player.life != null && !player.life.isDead
+							&& (player.transform.position - spawn.point).sqrMagnitude < 18f * 18f)
+						{ blocked = true; break; }
+					}
+				if (!Dedicator.IsDedicatedServer && Player.LocalPlayer != null
+					&& Player.LocalPlayer.life != null && !Player.LocalPlayer.life.isDead
+					&& (Player.LocalPlayer.transform.position - spawn.point).sqrMagnitude < 18f * 18f)
+					blocked = true;
+				if (blocked) continue;
+				foreach (Zombie other in region.zombies)
+					if (other != null && !other.isDead
+						&& (other.transform.position - spawn.point).sqrMagnitude < 9f)
+						{ blocked = true; break; }
+				if (blocked) continue;
+				// Runtime spawn also rejects positions closer than 3 metres
+				// to a living zombie. Count the same separation now so the
+				// preflight does not promise 30 slots in overlapping points.
+				foreach (Vector3 earlier in hordePreflightPositions)
+					if ((earlier - spawn.point).sqrMagnitude < 9f)
+						{ blocked = true; break; }
+				if (blocked) continue;
+				hordePreflightPositions.Add(spawn.point);
+				if (++valid >= maximum) return valid;
+			}
+			return valid;
+		}
+
+		/// <summary>
+		/// false (padrao) = quantidade de zumbis do jogo original: o mapa decide o
+		/// maximo por regiao e os zumbis renascem so pelos timers normais.
+		/// true = liga os dois extras da Linha 1: eleva cada regiao para 30
+		/// (40 na lua cheia) e faz "eventos de horda" que revivem 10-30 zumbis
+		/// juntos a cada 180 s.
+		/// </summary>
+		public static bool UseExtraZombiePopulation = false;
+
+		private static void UpdateHordeRespawnEventServer()
+		{
+			if (!UseExtraZombiePopulation)
+				return;
+			if (!Provider.isServer
+				|| Level.info.type != ELevelType.SURVIVAL || regions == null
+				|| LevelZombies.zombies == null)
+				return;
+			if (pendingHordeRespawns <= 0)
+			{
+				if (Time.time < nextHordeRespawnEventAt)
+					return;
+				nextHordeRespawnEventAt = Time.time + HORDE_RESPAWN_EVENT_INTERVAL;
+				pendingHordeBound = -1;
+				int required = LightingManager.isFullMoon ? 20 : 10;
+				int maximum = LightingManager.isFullMoon ? 30 : 20;
+				for (int i = 0; i < regions.Length; ++i)
+				{
+					ZombieRegion region = regions[i];
+					if (region == null || region.PlayerCountInRegion <= 0
+						|| region.hasBeacon || !LevelNavigation.flagData[i].spawnZombies
+						|| i >= LevelZombies.zombies.Length
+						|| LevelZombies.zombies[i] == null)
+						continue;
+					int dead = 0;
+					foreach (Zombie zombie in region.zombies)
+						if (zombie != null && zombie.isDead) ++dead;
+					if (dead >= required && LevelZombies.zombies[i].Count >= required)
+					{
+						int chosenAnchor = -1;
+						int capacity = 0;
+						int pointCount = LevelZombies.zombies[i].Count;
+						int startAt = Random.Range(0, pointCount);
+						// Limit expensive authored-point scans per event to avoid
+						// a hitch when a town contains hundreds of spawnpoints.
+						int anchorAttempts = Mathf.Min(pointCount, 12);
+						int anchorStride = Mathf.Max(1, pointCount / anchorAttempts);
+						for (int candidate = 0; candidate < anchorAttempts; ++candidate)
+						{
+							int anchorIndex = (startAt + candidate * anchorStride) % pointCount;
+							int count = CountHordeClusterCapacity(i, anchorIndex, maximum);
+							if (count < required) continue;
+							chosenAnchor = anchorIndex;
+							capacity = count;
+							break;
+						}
+						if (chosenAnchor < 0) continue;
+						pendingHordeBound = i;
+						// Preflight the FULL cap, not just the minimum. Otherwise
+						// capacity is always 10/20 and the intended variable
+						// horde size silently collapses to its minimum.
+						pendingHordeRespawns = Random.Range(required,
+							Mathf.Min(maximum, Mathf.Min(dead, capacity)) + 1);
+						pendingHordeSpawnCursor = chosenAnchor;
+						pendingHordeAnchor = LevelZombies.zombies[i][chosenAnchor].point;
+						pendingHordeZombieCursor = 0;
+						hordeUsedSpawnpoints.Clear();
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+						Debug.Log("[ZombieHordeSpawn] Planned size="
+							+ pendingHordeRespawns + " region=" + i
+							+ " validClusterCapacity=" + capacity
+							+ " moon=" + LightingManager.isFullMoon);
+#endif
+						break;
+					}
+				}
+				if (pendingHordeBound < 0)
+					return;
+			}
+			if (pendingHordeBound < 0 || pendingHordeBound >= regions.Length)
+			{
+				pendingHordeRespawns = 0;
+				return;
+			}
+			ZombieRegion activeRegion = regions[pendingHordeBound];
+			List<ZombieSpawnpoint> points = LevelZombies.zombies[pendingHordeBound];
+			if (activeRegion == null || activeRegion.PlayerCountInRegion == 0
+				|| activeRegion.hasBeacon || points == null || points.Count == 0
+				|| !LevelNavigation.flagData[pendingHordeBound].spawnZombies)
+			{
+				pendingHordeRespawns = 0;
+				return;
+			}
+			int spawned = 0;
+			while (pendingHordeRespawns > 0 && spawned < HORDE_RESPAWN_MAX_PER_TICK
+				&& pendingHordeZombieCursor < activeRegion.zombies.Count)
+			{
+				Zombie zombie = activeRegion.zombies[pendingHordeZombieCursor++];
+				if (zombie == null || !zombie.isDead) continue;
+				bool valid = false;
+				for (int check = 0; check < points.Count; ++check)
+				{
+					int index = (pendingHordeSpawnCursor + check) % points.Count;
+					if (hordeUsedSpawnpoints.Contains(index)) continue;
+					ZombieSpawnpoint spawn = points[index];
+					// Keep all revived members in one actual local group, not
+					// scattered over the entire navigation region.
+					if ((spawn.point - pendingHordeAnchor).sqrMagnitude > HORDE_SPAWN_CLUSTER_RADIUS_SQR)
+						continue;
+					if (!SafezoneManager.checkPointValid(spawn.point)
+						|| !LevelNavigation.checkNavigation(spawn.point)) continue;
+					// Do not materialize a fresh horde immediately beside a
+					// connected player; native visibility, collision and spawning
+					// should have time to resolve naturally.
+					bool nearPlayer = false;
+					if (Provider.clients != null)
+					{
+						foreach (SteamPlayer client in Provider.clients)
+						{
+							Player player = client != null ? client.player : null;
+							if (player != null && player.life != null && !player.life.isDead
+								&& (player.transform.position - spawn.point).sqrMagnitude < 18f * 18f)
+							{ nearPlayer = true; break; }
+						}
+					}
+					if (!Dedicator.IsDedicatedServer && Player.LocalPlayer != null
+						&& Player.LocalPlayer.life != null && !Player.LocalPlayer.life.isDead
+						&& (Player.LocalPlayer.transform.position - spawn.point).sqrMagnitude < 18f * 18f)
+						nearPlayer = true;
+					if (nearPlayer) continue;
+					bool occupied = false;
+					foreach (Zombie other in activeRegion.zombies)
+						if (other != null && !other.isDead
+							&& (other.transform.position - spawn.point).sqrMagnitude < 9f)
+						{ occupied = true; break; }
+					if (occupied) continue;
+					// Map assets/authoring can differ after the cluster
+					// preflight. Never index an invalid table during a batch.
+					if (spawn.type >= LevelZombies.tables.Count) continue;
+					ZombieTable table = LevelZombies.tables[spawn.type];
+					if (table == null || table.isMega) continue;
+					byte shirt, pants, hat, gear;
+					table.GetSpawnClothingParameters(out shirt, out pants, out hat, out gear);
+					EZombieSpeciality kind = generateZombieSpeciality((byte)pendingHordeBound, table);
+					if (kind.IsBoss()) kind = EZombieSpeciality.NORMAL;
+					zombie.sendRevive(spawn.type, (byte)kind, shirt, pants, hat, gear,
+						spawn.point + Vector3.up * 0.5f, Random.Range(0f, 360f));
+					hordeUsedSpawnpoints.Add(index);
+					pendingHordeSpawnCursor = (index + 1) % points.Count;
+					pendingHordeRespawns--;
+					spawned++;
+					valid = true;
+					break;
+				}
+				if (!valid) { pendingHordeRespawns = 0; break; }
+			}
+			if (pendingHordeZombieCursor >= activeRegion.zombies.Count)
+				pendingHordeRespawns = 0;
+		}
+
 		private void Update()
 		{
 			if (!Level.isLoaded)
 			{
 				return;
 			}
+
+			// A region held alive for a real chase is released only after
+			// it has no local player AND no still-hunting zombie.
+			PruneInactivePursuitRegionsServer();
 
 			if (!Provider.isServer && AllZombies != null)
 			{
@@ -1735,6 +2201,25 @@ namespace SDG.Unturned
 			{
 				return;
 			}
+
+			// Mobile NPCs are not Provider.clients, so vanilla player alerting cannot wake
+			// nearby zombies for them. Periodically test all zombies for nearby visible NPCs.
+			if (Provider.isServer && AllZombies != null && Time.time >= nextMobileNPCTargetScan)
+			{
+				nextMobileNPCTargetScan = Time.time + MOBILE_NPC_TARGET_SCAN_INTERVAL;
+				if (MobileNPCRegistry.CountLivingDrivers() > 0)
+				{
+					for (int i = 0; i < AllZombies.Count; ++i)
+					{
+						Zombie zombie = AllZombies[i];
+						zombie?.TryAcquireVisibleMobileNPCTarget();
+					}
+				}
+			}
+
+			// Ambient horde formation is explicitly triggered below by a
+			// conservative, population-limited region event rather than each
+			// zombie independently receiving imaginary noise.
 
 			int start;
 			int end;
@@ -1768,11 +2253,36 @@ namespace SDG.Unturned
 
 				if (zombie == null)
 				{
-					UnturnedLog.error("Missing zombie " + index);
+					// Self-heal stale entries left by destroyed or externally removed zombies.
+					// Iterate backwards, so removing the current entry does not skip earlier entries.
+					tickingZombies.RemoveAt(index);
+					if (!hasWarnedMissingTickZombie)
+					{
+						hasWarnedMissingTickZombie = true;
+						UnturnedLog.warn("Removed a missing zombie reference from tickingZombies. Further occurrences will be suppressed.");
+					}
 					continue;
 				}
 
 				zombie.tick();
+
+				// A zombie can keep hunting across navigation / POI boundaries
+				// even after the player leaves the region where it originally spawned.
+				// The historical optimization below updates only regions containing
+				// players, so a cross-region pursuer would otherwise stop publishing
+				// movement / stuck detection while still receiving hunt ticks.
+				//
+				// Process this *already budgeted* active hunter here rather than
+				// iterating every zombie in empty regions. Zombies whose origin
+				// region has players are updated by the normal regional pass below,
+				// so none gets duplicate OnUpdate calls.
+				if (zombie.isHunting && !zombie.isDead && regions != null
+					&& zombie.bound < regions.Length)
+				{
+					ZombieRegion homeRegion = regions[zombie.bound];
+					if (homeRegion != null && homeRegion.PlayerCountInRegion < 1)
+						zombie.OnUpdate();
+				}
 			}
 			UnityEngine.Profiling.Profiler.EndSample();
 
@@ -1795,6 +2305,30 @@ namespace SDG.Unturned
 			}
 			UnityEngine.Profiling.Profiler.EndSample();
 
+			// Non-hunting actors from a retained (now unoccupied) home bound
+			// still need their normal snapshot/idle audio updates while physically
+			// near the local player. Active hunters and occupied home regions
+			// have already been handled above; never duplicate their OnUpdate.
+			if (Provider.isServer && !Dedicator.IsDedicatedServer
+				&& Player.LocalPlayer != null && regions != null)
+			{
+				Vector3 localPosition = Player.LocalPlayer.transform.position;
+				for (int regionIndex = 0; regionIndex < regions.Length; ++regionIndex)
+				{
+					ZombieRegion retained = regions[regionIndex];
+					if (retained == null || !retained.isNetworked
+						|| retained.PlayerCountInRegion > 0)
+						continue;
+					foreach (Zombie zombie in retained.zombies)
+					{
+						if (zombie != null && !zombie.isDead && !zombie.isHunting
+							&& (zombie.transform.position - localPosition).sqrMagnitude
+								<= RETAIN_NEARBY_ZOMBIE_DISTANCE_SQR)
+							zombie.OnUpdate();
+					}
+				}
+			}
+
 			if (Time.realtimeSinceStartup - lastTick > Provider.UPDATE_TIME)
 			{
 				lastTick += Provider.UPDATE_TIME;
@@ -1811,6 +2345,8 @@ namespace SDG.Unturned
 			UnityEngine.Profiling.Profiler.BeginSample("ZombieManager.respawnZombies()");
 			respawnZombies();
 			UnityEngine.Profiling.Profiler.EndSample();
+
+			UpdateHordeRespawnEventServer();
 
 			respawnZombiesBound++;
 

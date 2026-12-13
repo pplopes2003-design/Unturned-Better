@@ -130,6 +130,13 @@ namespace SDG.Unturned
 							info.material = PhysicsTool.GetLegacyMaterialByName(info.materialName);
 #pragma warning restore
 							break;
+						case ERaycastInfoType.MOBILE_NPC:
+							// Runtime NPCs have no native Player/Zombie region ID. Resolve
+							// the collider again with a server-side physical raycast.
+							reader.ReadEnum(out info.usage);
+							reader.ReadClampedVector3(out info.point);
+							reader.ReadNormalVector3(out info.direction);
+							break;
 						case ERaycastInfoType.SKIP:
 							info = null;
 							break;
@@ -499,6 +506,16 @@ namespace SDG.Unturned
 						writer.WriteUInt32(info.vehicle.instanceID);
 						writer.WriteTransform(info.collider?.transform);
 					}
+					else if ((info.collider != null
+							? info.collider.transform : info.transform) is Transform mobileHitTransform
+						&& mobileHitTransform.GetComponentInParent<MobileNPCHumanoidVitals>() != null)
+					{
+						// No unsynchronized runtime Transform in network packets.
+						writer.WriteEnum(ERaycastInfoType.MOBILE_NPC);
+						writer.WriteEnum(usage);
+						writer.WriteClampedVector3(info.point);
+						writer.WriteNormalVector3(info.direction);
+					}
 					else if (info.transform != null)
 					{
 						if (info.transform.CompareTag("Barricade"))
@@ -795,7 +812,8 @@ namespace SDG.Unturned
 		VEHICLE,
 		BARRICADE,
 		STRUCTURE,
-		RESOURCE
+		RESOURCE,
+		MOBILE_NPC
 	}
 
 	/// <summary>
@@ -985,6 +1003,79 @@ namespace SDG.Unturned
 					continue;
 				}
 
+				if (inputInfo.type == ERaycastInfoType.MOBILE_NPC)
+				{
+					// The client identifies an approximate point, NEVER the authoritative
+					// target. Validate the FIRST actual hit against server world physics.
+					if (usage != ERaycastInfoUsage.Gun && usage != ERaycastInfoUsage.Melee
+						&& usage != ERaycastInfoUsage.Punch)
+						return null;
+					Vector3 origin = rayOriginOverride.HasValue
+						? rayOriginOverride.Value : player.look.aim.position;
+					Vector3 delta = inputInfo.point - origin;
+					float sqrDistance = delta.sqrMagnitude;
+					if (float.IsNaN(sqrDistance) || float.IsInfinity(sqrDistance)
+						|| sqrDistance < 0.0025f || sqrDistance > 562500f
+						|| (usage == ERaycastInfoUsage.Melee && sqrDistance > 225f)
+						|| (usage == ERaycastInfoUsage.Punch && sqrDistance > 4.0f))
+						return null;
+					float distance = Mathf.Sqrt(sqrDistance);
+					Vector3 direction = delta / distance;
+					if (usage == ERaycastInfoUsage.Punch)
+					{
+						// The client cannot redirect an unarmed strike sideways
+						// independently of the server player's real aiming direction.
+						Vector3 serverFacing = player.look.aim.forward;
+						if (Vector3.Dot(serverFacing, direction) < 0.95f)
+							return null;
+					}
+					// Custom NPC anatomy lives on ENTITY (23). Vanilla
+					// DAMAGE_SERVER intentionally excludes that layer, which
+					// previously REJECTED every reported MOBILE_NPC hit here.
+					// The custom NPC must be the FIRST actual physical hit.
+					// Preserve normal world occlusion AND other living players /
+					// zombies in front of the target. DAMAGE_SERVER intentionally
+					// excludes their native layers, so include them explicitly here.
+					// As before, the server ignores the shooting player's own body.
+					RaycastInfo confirmation = DamageTool.raycast(
+						new Ray(origin, direction),
+						usage == ERaycastInfoUsage.Punch ? 1.95f : distance + 0.75f,
+						RayMasks.DAMAGE_SERVER | RayMasks.ENTITY
+							| RayMasks.PLAYER | RayMasks.ENEMY,
+						ignorePlayer: player);
+					Collider confirmedCollider = confirmation != null ? confirmation.collider : null;
+					MobileNPCHumanoidVitals confirmedVitals = confirmedCollider != null
+						? confirmedCollider.GetComponentInParent<MobileNPCHumanoidVitals>() : null;
+					if (confirmedVitals == null || confirmedVitals.IsDead
+						|| (confirmation.point - inputInfo.point).sqrMagnitude > 2.25f)
+					{
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+						// Distinguish client hitmarker from a server-authorized hit.
+						// Bounded to once per 2s per PlayerInput, not every bullet.
+						if (Time.time >= nextMobileNPCHitRejectedLogAt)
+						{
+							nextMobileNPCHitRejectedLogAt = Time.time + 2f;
+							Debug.LogWarning("[MobileNPCDamageValidation] Rejected " + usage
+								+ " ray: firstServerCollider="
+								+ (confirmedCollider != null ? confirmedCollider.name : "<none>")
+								+ ", targetVitals=" + (confirmedVitals != null)
+								+ ", serverPoint=" + confirmation.point
+								+ ", reportedPoint=" + inputInfo.point + ".");
+						}
+#endif
+						return null;
+					}
+					inputInfo.point = confirmation.point;
+					inputInfo.direction = direction;
+					// Vanilla limb serialization is absent for custom hitboxes. Default
+					// to a known torso multiplier; the weapon adapter independently
+					// resolves anatomical head/arm/leg at the confirmed hit point.
+					inputInfo.limb = ELimb.SPINE;
+					inputInfo.transform = confirmedCollider.transform;
+					inputInfo.colliderTransform = confirmedCollider.transform;
+					return inputInfo;
+				}
+
 				if (doOcclusionCheck)
 				{
 					// Called when obstruction.transform is not null, so compare against inputInfo.transform 
@@ -1062,6 +1153,8 @@ namespace SDG.Unturned
 		private RaycastHit obstruction;
 
 		private float lastInputed;
+		// Diagnostic only; never override authoritative hit rejection.
+		private float nextMobileNPCHitRejectedLogAt;
 		private bool hasInputed;
 		private bool isDismissed;
 
@@ -1074,7 +1167,8 @@ namespace SDG.Unturned
 
 		public bool isRaycastInvalid(RaycastInfo info)
 		{
-			return info.player == null && info.zombie == null && info.animal == null && info.vehicle == null && info.transform == null;
+			return info.player == null && info.zombie == null && info.animal == null
+				&& info.vehicle == null && info.transform == null && info.collider == null;
 		}
 
 		public void sendRaycast(RaycastInfo info, ERaycastInfoUsage usage)
@@ -1119,6 +1213,11 @@ namespace SDG.Unturned
 				else if (input.vehicle != null)
 				{
 					input.type = ERaycastInfoType.VEHICLE;
+				}
+				else if ((input.colliderTransform != null ? input.colliderTransform : input.transform) is Transform npcCollider
+					&& npcCollider.GetComponentInParent<MobileNPCHumanoidVitals>() != null)
+				{
+					input.type = ERaycastInfoType.MOBILE_NPC;
 				}
 				else if (input.transform != null)
 				{

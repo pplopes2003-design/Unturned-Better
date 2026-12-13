@@ -936,6 +936,14 @@ namespace SDG.Unturned
 				if (thirdAttachments.barrelAsset == null || !thirdAttachments.barrelAsset.isSilenced || player.equipment.state[16] == 0)
 				{
 					AlertTool.alert(transform.position, equippedGunAsset.alertRadius);
+					// The native gun alert above is the ONLY zombie alert. Mobile
+					// survivors are separate server-owned listeners, not vanilla
+					// Player entities, so relay the very same loudness to them.
+					// Keeping this inside the unsilenced-barrel branch preserves
+					// vanilla suppressed shots and worn-out silencers.
+					if (player != null && equippedGunAsset.alertRadius > 0f)
+						MobileNPCRegistry.NotifyGunfire(transform.position,
+							equippedGunAsset.alertRadius, player);
 				}
 
 				if (Provider.modeConfigData.Items.ShouldWeaponTakeDamage && player.equipment.quality > 0 && Random.value < ((ItemWeaponAsset) player.equipment.asset).durability)
@@ -1681,7 +1689,39 @@ namespace SDG.Unturned
 						RuntimeGizmos.Get().Line(ray.origin, ray.origin + ray.direction * travelLength, Color.red, lifespan: 30.0f);
 #endif // WITH_BALLISTIC_TRAJECTORY_GIZMOS
 
-						if (info.player != null && equippedGunAsset.playerDamageMultiplier.damage > 1 && (DamageTool.isPlayerAllowedToDamagePlayer(player, info.player) || equippedGunAsset.bypassAllowedToDamagePlayer))
+						Transform clientNPCHit = info.collider != null ? info.collider.transform : info.transform;
+						MobileNPCHumanoidVitals mobileNPCVitals = clientNPCHit != null
+							? clientNPCHit.GetComponentInParent<MobileNPCHumanoidVitals>()
+							: null;
+						// Remote NPCs are visual-only: they cannot have real
+						// client-side Vitals. Their six anatomical hitboxes let
+						// the shooter report an impact position; server-side
+						// MobileNPCDamageBridge still verifies the first
+						// physical hit before applying any damage.
+						MobileNPCBodyHitbox remoteNpcHit = mobileNPCVitals == null
+							&& clientNPCHit != null
+							? clientNPCHit.GetComponentInParent<MobileNPCBodyHitbox>()
+							: null;
+						if (remoteNpcHit != null && equippedGunAsset.zombieDamageMultiplier.damage > 0f)
+						{
+							bool headHit = remoteNpcHit.BodyPart == MobileNPCInjurySystem.BodyPart.Head;
+							PlayerUI.hitmark(info.point, pellets > 1,
+								headHit ? EPlayerHit.CRITICAL : EPlayerHit.ENTITIY);
+							if (hit != EPlayerHit.CRITICAL)
+								hit = headHit ? EPlayerHit.CRITICAL : EPlayerHit.ENTITIY;
+						}
+						else if (mobileNPCVitals != null && !mobileNPCVitals.IsDead && equippedGunAsset.zombieOrPlayerDamageMultiplier.multiply(
+						mobileNPCVitals.ResolveBodyPartAtWorldPoint(info.point, clientNPCHit) == MobileNPCInjurySystem.BodyPart.Head
+							? ELimb.SKULL : info.limb) > 1)
+						{
+							bool headHit = mobileNPCVitals.ResolveBodyPartAtWorldPoint(info.point, clientNPCHit)
+								== MobileNPCInjurySystem.BodyPart.Head;
+							PlayerUI.hitmark(info.point, pellets > 1,
+								headHit ? EPlayerHit.CRITICAL : EPlayerHit.ENTITIY);
+							if (hit != EPlayerHit.CRITICAL)
+								hit = headHit ? EPlayerHit.CRITICAL : EPlayerHit.ENTITIY;
+						}
+						else if (info.player != null && equippedGunAsset.playerDamageMultiplier.damage > 1 && (DamageTool.isPlayerAllowedToDamagePlayer(player, info.player) || equippedGunAsset.bypassAllowedToDamagePlayer))
 						{
 							if (hit != EPlayerHit.CRITICAL)
 							{
@@ -1999,7 +2039,46 @@ namespace SDG.Unturned
 
 					ERagdollEffect ragdollEffect = player.equipment.getUseableRagdollEffect();
 
-					if (info.type == ERaycastInfoType.PLAYER)
+					// Mobile NPCs are not Players or Zombies in the vanilla raycast enum.
+					// The authoritative gun input carries its collider separately; use that
+					// transform first so the server resolves our custom hitbox reliably.
+					Transform gunHitTransform = info.colliderTransform != null
+						? info.colliderTransform : info.transform;
+					// The client can display a custom Entity-layer hitmarker even
+					// when native InputInfo has no network-serialized collider for
+					// ERaycastInfoType.NONE. Reconstruct ONLY if the server's
+					// FIRST ray hit is a real unobstructed anatomical NPC hitbox,
+					// at the reported position. No player-controlled damage or
+					// through-wall remote hit is accepted.
+					if (gunHitTransform == null
+						|| gunHitTransform.GetComponentInParent<MobileNPCHumanoidVitals>() == null)
+					{
+						MobileNPCDamageBridge.TryResolvePhysicalServerHit(
+							bullet.origin, info.point, equippedGunAsset.range,
+							out gunHitTransform);
+					}
+					MobileNPCHumanoidVitals mobileNPCVitals = gunHitTransform != null
+						? gunHitTransform.GetComponentInParent<MobileNPCHumanoidVitals>()
+						: null;
+					if (mobileNPCVitals != null)
+					{
+						if (Provider.isServer && !mobileNPCVitals.IsDead)
+						{
+							MobileNPCInjurySystem.BodyPart hitPart = mobileNPCVitals.ResolveBodyPartAtWorldPoint(info.point, gunHitTransform);
+							ELimb effectiveLimb = hitPart == MobileNPCInjurySystem.BodyPart.Head
+								? ELimb.SKULL : ELimb.SPINE;
+							float mobileNPCDamage = equippedGunAsset.zombieOrPlayerDamageMultiplier.multiply(effectiveLimb) * times;
+							// Do not turn a zero/negative damage multiplier into a magical
+							// 1 HP hit. Vitals remains the sole authoritative damage owner.
+							if (!float.IsNaN(mobileNPCDamage) && !float.IsInfinity(mobileNPCDamage)
+								&& mobileNPCDamage > 0f)
+							{
+								mobileNPCVitals.ApplyValidatedWeaponImpactServer(mobileNPCDamage,
+									info.point, info.direction, player.transform, true, gunHitTransform);
+							}
+						}
+					}
+					else if (info.type == ERaycastInfoType.PLAYER)
 					{
 						if (info.player != null)
 						{

@@ -171,6 +171,10 @@ namespace SDG.Unturned
 		{
 			if (channel.IsLocalPlayer)
 			{
+				// The active mobile dialogue owns interaction input. Do not
+				// reopen, highlight or interact with world objects underneath it.
+				if (MobileNPCInteractionController.IsDialogOpenFor(player))
+					return;
 				if (player.stance.stance != EPlayerStance.DRIVING && player.stance.stance != EPlayerStance.SITTING && player.life.IsAlive && !player.workzone.isBuilding)
 				{
 					UnityEngine.Profiling.Profiler.BeginSample("Raycast");
@@ -179,7 +183,10 @@ namespace SDG.Unturned
 					{
 						lastInteract = Time.realtimeSinceStartup;
 
-						int interactRayMask = RayMasks.PLAYER_INTERACT;
+						// Mobile NPC anatomical hitboxes use ENTITY, not PLAYER/ENEMY.
+						// Without this layer the stock focus ray cannot ever
+						// reach the MobileNPCInteractionService dialogue branch.
+						int interactRayMask = RayMasks.PLAYER_INTERACT | RayMasks.ENTITY;
 						if (player.stance.stance == EPlayerStance.CLIMB)
 						{
 							interactRayMask &= ~RayMasks.LADDER;
@@ -309,6 +316,14 @@ namespace SDG.Unturned
 								PlayerUI.hint(target != null ? target : focus, message, text, color);
 							}
 						}
+					}
+					else if (focus != null && focus.GetComponentInParent<MobileNPCHumanoidDisposition>() is MobileNPCHumanoidDisposition mobileNPCDisposition
+						&& mobileNPCDisposition.CurrentRole != MobileNPCHumanoidDisposition.Role.Hostile && !PlayerUI.window.showCursor)
+					{
+						PlayerUI.hint(focus, EPlayerMessage.TALK,
+							mobileNPCDisposition.CurrentRole == MobileNPCHumanoidDisposition.Role.Friendly
+								? "Falar / negociar"
+								: "Conversar", Color.white);
 					}
 					else if (purchaseAsset != null && player.movement.purchaseNode != null && !PlayerUI.window.showCursor)
 					{
@@ -485,6 +500,10 @@ namespace SDG.Unturned
 										{
 											interactable.use();
 										}
+									}
+									else if (focus != null && focus.GetComponentInParent<MobileNPCHumanoidDisposition>() is MobileNPCHumanoidDisposition mobileNPCDisposition)
+									{
+										MobileNPCInteractionService.InteractLocal(player, mobileNPCDisposition);
 									}
 									else if (purchaseAsset != null)
 									{
