@@ -29,14 +29,25 @@ namespace SDG.Unturned
         public static float VolumeHeight = 80f;
         /// <summary>Se o jogador sair mais que isso do centro, refaz o bake.</summary>
         public static float RecenterDistance = 40f;
-        /// <summary>Refaz periodicamente para pegar construcoes novas (s). 0 = nunca.</summary>
-        public static float PeriodicRefreshSeconds = 60f;
+        /// <summary>
+        /// Refaz periodicamente para pegar construcoes novas (s). 0 = nunca.
+        /// Desligado enquanto o bake for sincrono, para nao travar o jogo a
+        /// cada minuto; construcoes novas entram no passo 6 (rebake por regiao).
+        /// </summary>
+        public static float PeriodicRefreshSeconds = 0f;
         /// <summary>Tamanho do voxel. Menor = mais preciso e mais lento.</summary>
         public static float VoxelSize = 0.15f;
         /// <summary>Espera depois que o jogador aparece, para as regioes ativarem.</summary>
         public static float FirstBakeDelaySeconds = 8f;
         /// <summary>Se o bake assincrono passar disso, registramos erro e refazemos.</summary>
         public static float BuildTimeoutSeconds = 90f;
+        /// <summary>
+        /// Teste da build Test3 (13/12): o bake assincrono chegava a 100% e o
+        /// AsyncOperation nunca ficava isDone (provavelmente preso na fila de
+        /// operacoes assincronas da Unity atras de outra operacao do jogo).
+        /// Por isso o padrao agora e o bake SINCRONO, que mede quanto o jogo para.
+        /// </summary>
+        public static bool UseAsyncBake = false;
 
         /// <summary>
         /// Camadas cujos colisores viram geometria do NavMesh.
@@ -72,6 +83,7 @@ namespace SDG.Unturned
         private float nextRefreshAt;
         private float buildStartedAt;
         private float nextHeartbeatAt;
+        private long lastSyncBakeMs;
         private float anchorSeenAt = -1f;
         private static readonly Collider[] overlapBuffer = new Collider[8192];
         private readonly Dictionary<int, int> physicsByLayer = new Dictionary<int, int>();
@@ -244,9 +256,20 @@ namespace SDG.Unturned
             pendingBounds = bounds;
             buildStartedAt = Time.realtimeSinceStartup;
             nextHeartbeatAt = buildStartedAt + 5f;
-            pendingBuild = NavMeshBuilder.UpdateNavMeshDataAsync(navMeshData, settings, sources, bounds);
             builtCenter = center;
             nextRefreshAt = Time.realtimeSinceStartup + Mathf.Max(5f, PeriodicRefreshSeconds);
+            if (UseAsyncBake)
+            {
+                pendingBuild = NavMeshBuilder.UpdateNavMeshDataAsync(navMeshData, settings, sources, bounds);
+            }
+            else
+            {
+                Stopwatch bakeWatch = Stopwatch.StartNew();
+                bool ok = NavMeshBuilder.UpdateNavMeshData(navMeshData, settings, sources, bounds);
+                lastSyncBakeMs = bakeWatch.ElapsedMilliseconds;
+                if (!ok)
+                    Debug.LogError("[MobileNPCNavMesh] UpdateNavMeshData (sincrono) retornou false.");
+            }
 
             Debug.Log("[MobileNPCNavMesh] Bake iniciado: centro=" + center
                 + ", fontes coletadas=" + collected + ", usadas=" + sources.Count
@@ -254,7 +277,10 @@ namespace SDG.Unturned
                 + "\n  colisores fisicos ativos na caixa (Physics.OverlapBox): " + physicsColliders
                 + " -> " + FormatLayers(physicsByLayer)
                 + "\n  usadas por layer: " + FormatLayers(keptByLayer)
-                + "\n  DESCARTADAS (malha sem Read/Write) por layer: " + FormatLayers(droppedByLayer));
+                + "\n  DESCARTADAS (malha sem Read/Write) por layer: " + FormatLayers(droppedByLayer)
+                + (UseAsyncBake ? "" : "\n  bake sincrono: " + lastSyncBakeMs + "ms (o jogo para esse tempo)"));
+            if (!UseAsyncBake)
+                FinishBuild();
         }
 
         /// <summary>

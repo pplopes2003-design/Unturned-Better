@@ -562,6 +562,13 @@ namespace SDG.Unturned
         /// The shot's authoritative direction, enemy visibility and damage
         /// remain entirely outside this presentation-only component.
         /// </summary>
+        /// <summary>
+        /// false = como o jogador: confia na pose nativa (clip Equip) quando os
+        /// bracos estao levantados. true = comportamento antigo (exige que o
+        /// vetor modelo->cano aponte para o alvo, senao usa a pose procedural).
+        /// </summary>
+        public static bool RequireBarrelAlignmentForNativePose = false;
+
         private void UpdateActualGunShoulderPose()
         {
             if (!weaponVisualActive
@@ -605,8 +612,16 @@ namespace SDG.Unturned
             }
             bool nativeBarrelAligned = nativeGunForward.sqrMagnitude > 0.5f
                 && Vector3.Dot(nativeGunForward, intendedGunDirection) > 0.94f;
+            // Player parity (2026-12-13): the player's third-person gun pose is
+            // just the item's native Equip clip held on its last frame, with no
+            // barrel-direction test. The barrel test below measured the vector
+            // model-origin -> Barrel, which is not the bore on most guns, so it
+            // rejected good native poses and switched to the procedural
+            // shoulders (Test3 log: every gun used the fallback), which is what
+            // makes NPC guns look off-axis. Keep the arms-raised test only.
+            bool barrelTestPasses = nativeBarrelAligned || !RequireBarrelAlignmentForNativePose;
             bool nativePoseAvailable = gunPoseFallbackBlend <= 0.001f
-                && nativePoseRaised && nativeBarrelAligned && legacyAnimation != null
+                && nativePoseRaised && barrelTestPasses && legacyAnimation != null
                 && IsOwnedWeaponClip(equippedWeaponHoldClip)
                 && weaponPosePlaying;
 
@@ -626,7 +641,10 @@ namespace SDG.Unturned
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
                 Debug.LogWarning("[MobileNPCWeaponPose] Native rifle stance "
                     + "was not visually effective; using verified shoulder "
-                    + "bones as procedural fallback npc=" + name
+                    + "bones as procedural fallback armsRaised=" + nativePoseRaised
+                    + " barrelAligned=" + nativeBarrelAligned
+                    + " playing=" + weaponPosePlaying
+                    + " npc=" + name
                     + " item=" + boundWeaponAssetID
                     + " nativeClip=" + (equippedWeaponHoldClip ?? "(none)")
                     + ".", this);
