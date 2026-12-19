@@ -7,64 +7,47 @@ using Debug = UnityEngine.Debug;
 namespace SDG.Unturned
 {
     /// <summary>
-    /// Passo 2 do plano de navegacao (docs/NPC_NAVMESH_PLAN.md).
+    /// NavMesh da Unity assado EM TEMPO DE EXECUCAO ao redor dos jogadores
+    /// (docs/NPC_NAVMESH_PLAN.md). Ele so PLANEJA rotas; quem move o NPC
+    /// continua sendo o CharacterController do motor, no servidor.
     ///
-    /// O U3 SDK nao inclui o navmesh nativo dos zumbis (UnturnedPathfinding_Empty),
-    /// e os mapas sao carregados em tempo de execucao, entao nao existe cena para
-    /// "bakear" no Editor. Por isso este servico assa (bake) um NavMesh da Unity
-    /// EM TEMPO DE EXECUCAO, so numa caixa ao redor do jogador anfitriao, de forma
-    /// assincrona, e refaz quando o jogador se afasta do centro.
-    ///
-    /// Ele so PLANEJA rotas (NavMesh.CalculatePath). Quem move o NPC continua sendo
-    /// o CharacterController do MobileNPCHumanoidMotor, no servidor. Nao usamos
-    /// NavMeshAgent, para nao tirar a autoridade de fisica/movimento do servidor.
+    /// Versao 2 (19/12, "o jogo esta travando"): antes, a cada 40 m andados,
+    /// a caixa inteira de 160 m era refeita de uma vez (0,2 a 0,6 s com o jogo
+    /// parado). Agora o NavMesh e dividido em LADRILHOS (tiles) de ~38 m,
+    /// alinhados com os tiles internos da Unity. A cada poucos frames so UM
+    /// ladrilho e assado (~20-40 ms). Ladrilhos ja prontos ficam; os muito
+    /// longe de todos os jogadores sao apagados. Funciona com varios
+    /// jogadores (multiplayer): cada um tem o seu anel de ladrilhos.
     /// </summary>
     public sealed class MobileNPCNavMeshService : MonoBehaviour
     {
-        // ---- Configuracao (valores iniciais; ajustar depois dos testes) ----
+        // ---- Configuracao ----
 
-        /// <summary>Tamanho horizontal da caixa assada ao redor do jogador (m).</summary>
-        public static float VolumeSize = 160f;
-        /// <summary>Altura da caixa (m). Cobre predios de varios andares.</summary>
-        public static float VolumeHeight = 80f;
-        /// <summary>Se o jogador sair mais que isso do centro, refaz o bake.</summary>
-        public static float RecenterDistance = 40f;
-        /// <summary>
-        /// Refaz periodicamente para pegar construcoes novas (s). 0 = nunca.
-        /// Desligado enquanto o bake for sincrono, para nao travar o jogo a
-        /// cada minuto; construcoes novas entram no passo 6 (rebake por regiao).
-        /// </summary>
-        public static float PeriodicRefreshSeconds = 0f;
         /// <summary>Tamanho do voxel. Menor = mais preciso e mais lento.</summary>
         public static float VoxelSize = 0.15f;
+        /// <summary>Voxels por lado de cada tile (Unity). 256 * 0,15 = 38,4 m.</summary>
+        public static int TileVoxels = 256;
+        /// <summary>Raio (em tiles) mantido ao redor de cada jogador: 2 = 5x5 tiles (~190 m).</summary>
+        public static int TileRadius = 2;
+        /// <summary>Tiles alem deste raio (em tiles) de todos os jogadores sao apagados.</summary>
+        public static int ForgetRadius = 4;
+        /// <summary>Altura coberta por cada tile, centrada no jogador (m).</summary>
+        public static float VolumeHeight = 80f;
+        /// <summary>Intervalo minimo entre dois tiles assados (s). Espalha o custo.</summary>
+        public static float SecondsBetweenTiles = 0.1f;
         /// <summary>Espera depois que o jogador aparece, para as regioes ativarem.</summary>
         public static float FirstBakeDelaySeconds = 8f;
-        /// <summary>Se o bake assincrono passar disso, registramos erro e refazemos.</summary>
-        public static float BuildTimeoutSeconds = 90f;
-        /// <summary>
-        /// Teste da build Test3 (13/12): o bake assincrono chegava a 100% e o
-        /// AsyncOperation nunca ficava isDone (provavelmente preso na fila de
-        /// operacoes assincronas da Unity atras de outra operacao do jogo).
-        /// Por isso o padrao agora e o bake SINCRONO, que mede quanto o jogo para.
-        /// </summary>
-        public static bool UseAsyncBake = false;
+        /// <summary>Procura de janelas (passo 5). Desligada ate o motor saber pular.</summary>
+        public static bool WindowScanEnabled = false;
 
         /// <summary>
-        /// Camadas cujos colisores viram geometria do NavMesh.
-        /// Teste A (padrao): so geometria fisica (o que o CharacterController sente).
-        /// O layer NAVMESH (objeto "Nav" simplificado de cada predio) fica de fora
-        /// por padrao porque pode ser um bloco que tampa o interior; ligue
-        /// IncludeAuthoredNavLayer para comparar (Teste B).
-        /// Usamos exatamente a mascara com que o jogo move CharacterControllers
-        /// (RayMasks.CHARACTER_CONTROLLER_MOVE): se o jogador colide, o NavMesh ve.
+        /// Mesma mascara com que o jogo move CharacterControllers: se o jogador
+        /// colide, o NavMesh ve. O layer NAVMESH (objetos "Nav") fica de fora.
         /// </summary>
         public static int PhysicalLayerMask = RayMasks.CHARACTER_CONTROLLER_MOVE;
         public static bool IncludeAuthoredNavLayer = false;
 
-        // Mesmo capsula do template em MobileNPCPopulationBootstrap
-        // (height 2, radius 0.4, stepOffset 0.5, slopeLimit 75).
-        // O slope do NavMesh fica em 45: rampas mais ingremes que isso sao
-        // paredes/telhados na pratica, nao chao andavel.
+        // Mesma capsula do template em MobileNPCPopulationBootstrap.
         public static float AgentRadius = 0.4f;
         public static float AgentHeight = 2f;
         public static float AgentClimb = 0.5f;
@@ -76,34 +59,56 @@ namespace SDG.Unturned
 
         private NavMeshData navMeshData;
         private NavMeshDataInstance navMeshInstance;
-        private AsyncOperation pendingBuild;
-        private Bounds pendingBounds;
-        private Vector3 builtCenter;
+        private NavMeshBuildSettings buildSettings;
+        private float tileWorldSize;
         private bool hasBuiltOnce;
-        private float nextRefreshAt;
-        private float buildStartedAt;
-        private float nextHeartbeatAt;
-        private long lastSyncBakeMs;
+        private float nextTileAt;
         private float anchorSeenAt = -1f;
-        private static readonly Collider[] overlapBuffer = new Collider[8192];
-        private readonly Dictionary<int, int> physicsByLayer = new Dictionary<int, int>();
-        private readonly List<NavMeshBuildSource> sources = new List<NavMeshBuildSource>(4096);
+        private float nextSummaryAt;
+        private float nextWindowScanAt;
+        private int tilesBuiltSinceSummary;
+        private long msSinceSummary;
+        private long worstTileMs;
+        private readonly Dictionary<long, float> builtTiles = new Dictionary<long, float>(); // tile -> altura usada
+        private readonly List<Vector3> anchors = new List<Vector3>(8);
+        private readonly List<long> forgetScratch = new List<long>(32);
+        private readonly List<NavMeshBuildSource> sources = new List<NavMeshBuildSource>(1024);
+        private readonly List<NavMeshBuildSource> emptySources = new List<NavMeshBuildSource>();
         private readonly List<NavMeshBuildMarkup> markups = new List<NavMeshBuildMarkup>();
-        private readonly Dictionary<int, int> keptByLayer = new Dictionary<int, int>();
-        private readonly Dictionary<int, int> droppedByLayer = new Dictionary<int, int>();
         private static NavMeshPath scratchPath;
         private static readonly Vector3[] scratchCorners = new Vector3[256];
 
-        /// <summary>True quando ja existe NavMesh assado e carregado.</summary>
+        /// <summary>True quando ja existe ao menos um tile assado.</summary>
         public static bool IsReady => instance != null && instance.hasBuiltOnce;
+        /// <summary>Caixa que cobre os tiles prontos (aproximada).</summary>
         public static Bounds CurrentBounds { get; private set; }
         public static int LastRouteCornerCount { get; private set; }
         /// <summary>Motivo da ultima falha de rota, para o log.</summary>
         public static string LastFailureReason { get; private set; } = "";
 
+        /// <summary>
+        /// Existe algum jogador a menos de "radius" metros? Usado para nao gastar
+        /// planejamento caro com NPCs que ninguem esta vendo.
+        /// </summary>
+        public static bool IsNearAnyPlayer(Vector3 position, float radius)
+        {
+            float sq = radius * radius;
+            List<SteamPlayer> clients = Provider.clients;
+            for (int i = 0; i < clients.Count; ++i)
+            {
+                SteamPlayer client = clients[i];
+                if (client == null || client.player == null)
+                    continue;
+                Vector3 d = client.player.transform.position - position;
+                d.y = 0f;
+                if (d.sqrMagnitude <= sq)
+                    return true;
+            }
+            return false;
+        }
+
         // ---- Ciclo de vida ----
 
-        /// <summary>Chamado pelo bootstrap depois que o mapa carregou (so servidor).</summary>
         internal static void CreateForLoadedMap()
         {
             DestroyForMapChange();
@@ -121,6 +126,24 @@ namespace SDG.Unturned
                 Destroy(instance.gameObject);
                 instance = null;
             }
+        }
+
+        private void Awake()
+        {
+            tileWorldSize = TileVoxels * VoxelSize;
+            buildSettings = NavMesh.GetSettingsByID(0);
+            buildSettings.agentRadius = AgentRadius;
+            buildSettings.agentHeight = AgentHeight;
+            buildSettings.agentClimb = AgentClimb;
+            buildSettings.agentSlope = AgentSlope;
+            buildSettings.overrideVoxelSize = true;
+            buildSettings.voxelSize = VoxelSize;
+            buildSettings.overrideTileSize = true;
+            buildSettings.tileSize = TileVoxels;
+            buildSettings.minRegionArea = 2f;
+            buildSettings.buildHeightMesh = true;
+            navMeshData = new NavMeshData(0);
+            navMeshInstance = NavMesh.AddNavMeshData(navMeshData);
         }
 
         private void OnDestroy()
@@ -142,256 +165,189 @@ namespace SDG.Unturned
             }
             catch (System.Exception exception)
             {
-                // Sem isso, uma excecao aqui pararia o servico em silencio.
                 Debug.LogError("[MobileNPCNavMesh] ERRO no servico: " + exception);
-                pendingBuild = null;
-                nextRefreshAt = Time.realtimeSinceStartup + 10f;
+                nextTileAt = Time.realtimeSinceStartup + 5f;
             }
         }
 
         private void Tick()
         {
             float now = Time.realtimeSinceStartup;
-
-            if (pendingBuild != null)
-            {
-                if (!pendingBuild.isDone)
-                {
-                    // Batimento: prova no log que o bake esta andando (ou travou).
-                    if (now >= nextHeartbeatAt)
-                    {
-                        nextHeartbeatAt = now + 5f;
-                        Debug.Log("[MobileNPCNavMesh] Bake em andamento: "
-                            + (pendingBuild.progress * 100f).ToString("0") + "%, "
-                            + (now - buildStartedAt).ToString("0") + "s.");
-                    }
-                    if (now - buildStartedAt > BuildTimeoutSeconds)
-                    {
-                        Debug.LogError("[MobileNPCNavMesh] Bake assincrono passou de "
-                            + BuildTimeoutSeconds + "s sem terminar. Abandonando e tentando de novo em 30s.");
-                        pendingBuild = null;
-                        nextRefreshAt = now + 30f;
-                    }
-                    return;
-                }
-                FinishBuild();
-            }
-
-            Transform anchor = FindAnchor();
-            if (anchor == null)
+            CollectAnchors();
+            if (anchors.Count == 0)
             {
                 anchorSeenAt = -1f;
                 return;
             }
-
-            // O Unturned so ativa os objetos (e os colisores) das regioes perto do
-            // jogador DEPOIS que ele aparece. Se assarmos no primeiro frame, quase
-            // nada existe ainda (foi o que o teste de 13/12 mostrou: 15 fontes).
+            // O Unturned so ativa os objetos das regioes perto do jogador
+            // depois que ele aparece: esperar antes do primeiro tile.
             if (anchorSeenAt < 0f)
                 anchorSeenAt = now;
-            if (now - anchorSeenAt < FirstBakeDelaySeconds)
+            if (now - anchorSeenAt < FirstBakeDelaySeconds || now < nextTileAt)
                 return;
 
-            Vector3 position = anchor.position;
-            Vector3 flatOffset = position - builtCenter;
-            flatOffset.y = 0f;
-            bool needsBuild = !hasBuiltOnce
-                || flatOffset.magnitude > RecenterDistance
-                || Mathf.Abs(position.y - builtCenter.y) > VolumeHeight * 0.35f
-                || (PeriodicRefreshSeconds > 0f && now >= nextRefreshAt);
-            if (needsBuild)
-                StartBuild(position);
+            // 1) Proximo tile que falta: o mais perto de algum jogador.
+            long bestKey = 0;
+            float bestDistance = float.MaxValue;
+            float bestHeight = 0f;
+            for (int a = 0; a < anchors.Count; ++a)
+            {
+                Vector3 p = anchors[a];
+                int cx = Mathf.FloorToInt(p.x / tileWorldSize);
+                int cz = Mathf.FloorToInt(p.z / tileWorldSize);
+                for (int dx = -TileRadius; dx <= TileRadius; ++dx)
+                    for (int dz = -TileRadius; dz <= TileRadius; ++dz)
+                    {
+                        long key = Key(cx + dx, cz + dz);
+                        float builtHeight;
+                        // Ja assado nessa faixa de altura? (jogador subiu um morro grande = refaz)
+                        if (builtTiles.TryGetValue(key, out builtHeight)
+                            && Mathf.Abs(builtHeight - p.y) < VolumeHeight * 0.3f)
+                            continue;
+                        float distance = dx * dx + dz * dz;
+                        if (distance < bestDistance)
+                        {
+                            bestDistance = distance;
+                            bestKey = key;
+                            bestHeight = p.y;
+                        }
+                    }
+            }
+
+            if (bestDistance < float.MaxValue)
+            {
+                BuildTile(bestKey, bestHeight);
+                nextTileAt = now + SecondsBetweenTiles;
+            }
+            else
+            {
+                // Anel completo: apagar tiles longe de todos, um por vez.
+                ForgetOneFarTile();
+                nextTileAt = now + 0.5f;
+                if (WindowScanEnabled && now >= nextWindowScanAt)
+                {
+                    nextWindowScanAt = now + 30f;
+                    MobileNPCWindowLinks.Rebuild(NavMesh.CalculateTriangulation(), CurrentBounds);
+                }
+            }
+
+            if (now >= nextSummaryAt && tilesBuiltSinceSummary > 0)
+            {
+                nextSummaryAt = now + 10f;
+                Debug.Log("[MobileNPCNavMesh] " + tilesBuiltSinceSummary + " tiles assados nos ultimos 10 s, "
+                    + msSinceSummary + " ms no total, pior tile=" + worstTileMs + " ms, tiles ativos="
+                    + builtTiles.Count + ", jogadores=" + anchors.Count + ".");
+                tilesBuiltSinceSummary = 0;
+                msSinceSummary = 0;
+                worstTileMs = 0;
+            }
         }
 
-        /// <summary>
-        /// Por enquanto: o primeiro jogador conectado (no singleplayer, o anfitriao).
-        /// Varios jogadores distantes entre si ficam para um passo posterior.
-        /// </summary>
-        private static Transform FindAnchor()
+        private void CollectAnchors()
         {
+            anchors.Clear();
             List<SteamPlayer> clients = Provider.clients;
             for (int i = 0; i < clients.Count; ++i)
             {
                 SteamPlayer client = clients[i];
                 if (client != null && client.player != null)
-                    return client.player.transform;
+                    anchors.Add(client.player.transform.position);
             }
-            return null;
         }
 
-        // ---- Bake ----
+        private static long Key(int x, int z)
+        {
+            return ((long)x << 32) | (uint)z;
+        }
 
-        private void StartBuild(Vector3 center)
+        private Bounds TileBounds(long key, float centerHeight, float shrink)
+        {
+            int x = (int)(key >> 32);
+            int z = (int)(key & 0xffffffff);
+            float size = tileWorldSize - shrink * 2f;
+            Vector3 center = new Vector3((x + 0.5f) * tileWorldSize, centerHeight, (z + 0.5f) * tileWorldSize);
+            return new Bounds(center, new Vector3(size, VolumeHeight, size));
+        }
+
+        private void BuildTile(long key, float height)
         {
             Stopwatch watch = Stopwatch.StartNew();
-            Bounds bounds = new Bounds(center, new Vector3(VolumeSize, VolumeHeight, VolumeSize));
-
-            int mask = PhysicalLayerMask;
-            if (IncludeAuthoredNavLayer)
-                mask |= RayMasks.NAVMESH;
-
+            // Coleta um pouco alem do tile (geometria na borda), mas o build
+            // usa a caixa um pouco MENOR que o tile, para tocar so este tile.
+            Bounds collect = TileBounds(key, height, -2f);
+            Bounds build = TileBounds(key, height, 0.05f);
+            int mask = PhysicalLayerMask | (IncludeAuthoredNavLayer ? RayMasks.NAVMESH : 0);
             sources.Clear();
             markups.Clear();
-            NavMeshBuilder.CollectSources(bounds, mask, NavMeshCollectGeometry.PhysicsColliders,
+            NavMeshBuilder.CollectSources(collect, mask, NavMeshCollectGeometry.PhysicsColliders,
                 0, markups, sources);
-            int collected = sources.Count;
-            FilterUnreadableMeshes();
-            int physicsColliders = CountPhysicsColliders(bounds, mask);
-            long collectMs = watch.ElapsedMilliseconds;
-
-            if (navMeshData == null)
-            {
-                navMeshData = new NavMeshData(0);
-                navMeshInstance = NavMesh.AddNavMeshData(navMeshData);
-            }
-
-            NavMeshBuildSettings settings = NavMesh.GetSettingsByID(0);
-            settings.agentRadius = AgentRadius;
-            settings.agentHeight = AgentHeight;
-            settings.agentClimb = AgentClimb;
-            settings.agentSlope = AgentSlope;
-            settings.overrideVoxelSize = true;
-            settings.voxelSize = VoxelSize;
-            settings.minRegionArea = 2f;
-            // Altura exata da superficie (escadas): cantos da rota ficam no degrau real.
-            settings.buildHeightMesh = true;
-
-            pendingBounds = bounds;
-            buildStartedAt = Time.realtimeSinceStartup;
-            nextHeartbeatAt = buildStartedAt + 5f;
-            builtCenter = center;
-            nextRefreshAt = Time.realtimeSinceStartup + Mathf.Max(5f, PeriodicRefreshSeconds);
-            if (UseAsyncBake)
-            {
-                pendingBuild = NavMeshBuilder.UpdateNavMeshDataAsync(navMeshData, settings, sources, bounds);
-            }
-            else
-            {
-                Stopwatch bakeWatch = Stopwatch.StartNew();
-                bool ok = NavMeshBuilder.UpdateNavMeshData(navMeshData, settings, sources, bounds);
-                lastSyncBakeMs = bakeWatch.ElapsedMilliseconds;
-                if (!ok)
-                    Debug.LogError("[MobileNPCNavMesh] UpdateNavMeshData (sincrono) retornou false.");
-            }
-
-            Debug.Log("[MobileNPCNavMesh] Bake iniciado: centro=" + center
-                + ", fontes coletadas=" + collected + ", usadas=" + sources.Count
-                + ", coleta=" + collectMs + "ms, navLayer=" + IncludeAuthoredNavLayer
-                + "\n  colisores fisicos ativos na caixa (Physics.OverlapBox): " + physicsColliders
-                + " -> " + FormatLayers(physicsByLayer)
-                + "\n  usadas por layer: " + FormatLayers(keptByLayer)
-                + "\n  DESCARTADAS (malha sem Read/Write) por layer: " + FormatLayers(droppedByLayer)
-                + (UseAsyncBake ? "" : "\n  bake sincrono: " + lastSyncBakeMs + "ms (o jogo para esse tempo)"));
-            if (!UseAsyncBake)
-                FinishBuild();
-        }
-
-        /// <summary>
-        /// Num build (fora do Editor) a Unity nao consegue ler malhas sem Read/Write,
-        /// e o predio sumiria do NavMesh (NPC "atravessaria" a parede no plano).
-        /// No Editor ela consegue, o que esconderia o problema. Entao descartamos
-        /// essas malhas SEMPRE, para o Editor e o build se comportarem igual, e
-        /// contamos por layer para o log mostrar o tamanho do problema.
-        /// </summary>
-        private void FilterUnreadableMeshes()
-        {
-            keptByLayer.Clear();
-            droppedByLayer.Clear();
+            // Malhas sem Read/Write nao funcionam no build: descartar sempre
+            // (Editor e build iguais).
+            int dropped = 0;
             for (int i = sources.Count - 1; i >= 0; --i)
             {
                 NavMeshBuildSource source = sources[i];
-                int layer = source.component != null ? source.component.gameObject.layer : -1;
                 Mesh mesh = source.sourceObject as Mesh;
-                bool unreadable = source.shape == NavMeshBuildSourceShape.Mesh
-                    && (mesh == null || !mesh.isReadable);
-                Dictionary<int, int> bucket = unreadable ? droppedByLayer : keptByLayer;
-                int count;
-                bucket.TryGetValue(layer, out count);
-                bucket[layer] = count + 1;
-                if (unreadable)
-                    sources.RemoveAt(i);
-            }
-        }
-
-        /// <summary>
-        /// Conta, pela fisica, quantos colisores ativos existem na caixa. Se este
-        /// numero for bem maior que "fontes coletadas", o problema esta na coleta;
-        /// se for parecido e pequeno, os objetos ainda nao estavam ativos.
-        /// </summary>
-        private int CountPhysicsColliders(Bounds bounds, int mask)
-        {
-            physicsByLayer.Clear();
-            int count = Physics.OverlapBoxNonAlloc(bounds.center, bounds.extents, overlapBuffer,
-                Quaternion.identity, mask, QueryTriggerInteraction.Ignore);
-            for (int i = 0; i < count; ++i)
-            {
-                int layer = overlapBuffer[i].gameObject.layer;
-                int n;
-                physicsByLayer.TryGetValue(layer, out n);
-                physicsByLayer[layer] = n + 1;
-                overlapBuffer[i] = null;
-            }
-            return count;
-        }
-
-        private static string FormatLayers(Dictionary<int, int> byLayer)
-        {
-            if (byLayer.Count == 0)
-                return "(nenhuma)";
-            System.Text.StringBuilder sb = new System.Text.StringBuilder();
-            foreach (KeyValuePair<int, int> pair in byLayer)
-            {
-                string name = pair.Key >= 0 ? LayerMask.LayerToName(pair.Key) : "?";
-                sb.Append(name).Append('(').Append(pair.Key).Append(")=").Append(pair.Value).Append(' ');
-            }
-            return sb.ToString();
-        }
-
-        private void FinishBuild()
-        {
-            pendingBuild = null;
-            hasBuiltOnce = true;
-            CurrentBounds = pendingBounds;
-            float seconds = Time.realtimeSinceStartup - buildStartedAt;
-
-            NavMeshHit hit;
-            bool anchorOnMesh = NavMesh.SamplePosition(builtCenter, out hit, 3f, NavMesh.AllAreas);
-
-            // Tamanho do resultado: 0 triangulos = nada andavel foi gerado.
-            NavMeshTriangulation triangulation = NavMesh.CalculateTriangulation();
-            int triangles = triangulation.indices != null ? triangulation.indices.Length / 3 : 0;
-
-            // Auto-teste de rota: do jogador ate 4 pontos a 12 m (N, L, S, O).
-            int complete = 0;
-            if (anchorOnMesh)
-            {
-                if (scratchPath == null)
-                    scratchPath = new NavMeshPath();
-                Vector3[] directions = { Vector3.forward, Vector3.right, Vector3.back, Vector3.left };
-                for (int i = 0; i < directions.Length; ++i)
+                if (source.shape == NavMeshBuildSourceShape.Mesh && (mesh == null || !mesh.isReadable))
                 {
-                    NavMeshHit target;
-                    if (NavMesh.SamplePosition(hit.position + directions[i] * 12f, out target, 4f, NavMesh.AllAreas)
-                        && NavMesh.CalculatePath(hit.position, target.position, NavMesh.AllAreas, scratchPath)
-                        && scratchPath.status == NavMeshPathStatus.PathComplete)
-                        ++complete;
+                    sources.RemoveAt(i);
+                    ++dropped;
                 }
             }
+            NavMeshBuilder.UpdateNavMeshData(navMeshData, buildSettings, sources, build);
+            builtTiles[key] = height;
+            long ms = watch.ElapsedMilliseconds;
+            ++tilesBuiltSinceSummary;
+            msSinceSummary += ms;
+            if (ms > worstTileMs)
+                worstTileMs = ms;
+            if (dropped > 0)
+                Debug.LogWarning("[MobileNPCNavMesh] Tile " + build.center + ": " + dropped
+                    + " malhas sem Read/Write descartadas.");
 
-            try
+            if (!hasBuiltOnce)
             {
-                MobileNPCWindowLinks.Rebuild(triangulation, CurrentBounds);
+                hasBuiltOnce = true;
+                CurrentBounds = build;
+                Debug.Log("[MobileNPCNavMesh] Primeiro tile pronto em " + ms + " ms (" + sources.Count
+                    + " fontes). NavMesh em tiles de " + tileWorldSize.ToString("0.0") + " m.");
             }
-            catch (System.Exception exception)
+            else
             {
-                Debug.LogError("[MobileNPCWindow] ERRO ao procurar janelas: " + exception);
+                Bounds b = CurrentBounds;
+                b.Encapsulate(build);
+                CurrentBounds = b;
             }
+        }
 
-            Debug.Log("[MobileNPCNavMesh] Bake concluido em " + seconds.ToString("0.00")
-                + "s. Triangulos=" + triangles
-                + ", jogador sobre o NavMesh? " + (anchorOnMesh ? "SIM" : "NAO")
-                + (anchorOnMesh ? " (ponto=" + hit.position + ")" : "")
-                + ", rotas de teste completas=" + complete + "/4.");
+        private void ForgetOneFarTile()
+        {
+            forgetScratch.Clear();
+            foreach (KeyValuePair<long, float> pair in builtTiles)
+            {
+                int x = (int)(pair.Key >> 32);
+                int z = (int)(pair.Key & 0xffffffff);
+                bool near = false;
+                for (int a = 0; a < anchors.Count && !near; ++a)
+                {
+                    int cx = Mathf.FloorToInt(anchors[a].x / tileWorldSize);
+                    int cz = Mathf.FloorToInt(anchors[a].z / tileWorldSize);
+                    near = Mathf.Abs(x - cx) <= ForgetRadius && Mathf.Abs(z - cz) <= ForgetRadius;
+                }
+                if (!near)
+                {
+                    forgetScratch.Add(pair.Key);
+                    break;
+                }
+            }
+            for (int i = 0; i < forgetScratch.Count; ++i)
+            {
+                long key = forgetScratch[i];
+                // Build sem fontes = tile vazio (apaga o NavMesh dali).
+                NavMeshBuilder.UpdateNavMeshData(navMeshData, buildSettings, emptySources,
+                    TileBounds(key, builtTiles[key], 0.05f));
+                builtTiles.Remove(key);
+            }
         }
 
         // ---- Consulta de rota (usada pelo MobileNPCIndependentRouteProvider) ----

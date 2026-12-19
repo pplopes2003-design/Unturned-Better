@@ -382,6 +382,10 @@ namespace SDG.Unturned
 				|| Time.time < nextSharedHybridRecoveryAt
 				|| routeWaypoints.Count != 0 || hasDetourWaypoint)
 				return false;
+			// Performance (2026-12-19): no expensive grid A* for NPCs no player can see.
+			if (!MobileNPCNavMeshService.IsNearAnyPlayer(transform.position,
+				MobileNPCIndependentRouteProvider.FarFromPlayersRadius))
+				return false;
 			nextHybridRecoveryAt = Time.time + 4f;
 			nextSharedHybridRecoveryAt = Time.time + 0.35f;
 			if (Vector3.Distance(transform.position, goal) > 24f)
@@ -5237,7 +5241,8 @@ namespace SDG.Unturned
 			// 2026-12-19 (escadas): a NavMesh route already avoids static walls,
 			// and on stairs the horizontal probe below hits the upper steps /
 			// stair underside and threw the valid route away for 6 s. Trust it.
-			bool fromNavMesh = independentRouteProvider.DiagnosticStatus == "unity-navmesh-route";
+			bool fromNavMesh = independentRouteProvider.DiagnosticStatus == "unity-navmesh-route"
+				|| independentRouteProvider.DiagnosticStatus == "far-from-players-straight";
 			navMeshRouteLastWaypoint = fromNavMesh
 				? routeWaypoints[routeWaypoints.Count - 1] : new Vector3(float.NaN, 0f, 0f);
 			if (fromNavMesh)

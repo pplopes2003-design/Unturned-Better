@@ -23,6 +23,14 @@ namespace SDG.Unturned
         /// Desligue para comparar o comportamento antigo.
         /// </summary>
         public static bool UseUnityNavMeshFirst = true;
+        /// <summary>
+        /// 2026-12-19 (travamentos): NPCs a mais que isso de TODOS os jogadores
+        /// nao usam o planejador fisico caro (A* com centenas de testes de
+        /// capsula). Ninguem ve: andam em linha reta ate o destino e o
+        /// CharacterController resolve as colisoes. Ao chegar perto de um
+        /// jogador, voltam ao NavMesh normal.
+        /// </summary>
+        public static float FarFromPlayersRadius = 150f;
         private float nextNavMeshRequestAt;
         private float nextNavMeshLogAt;
 
@@ -53,6 +61,9 @@ namespace SDG.Unturned
         private void Update()
         {
             if (!Provider.isServer || controller == null || spatialMemory == null) return;
+            // Ninguem por perto: a memoria espacial (raycasts) nao vale o custo.
+            if (Time.frameCount % 15 != (GetInstanceID() & 15) % 15) return;
+            if (!MobileNPCNavMeshService.IsNearAnyPlayer(transform.position, FarFromPlayersRadius)) return;
             // Excluding the entire NPC layer also hides building geometry when a
             // map happens to reuse that layer. The sensor already filters the
             // owner's transform hierarchy, so preserve world collision layers.
@@ -100,6 +111,15 @@ namespace SDG.Unturned
             if (output == null) return false;
             output.Clear();
             if (!isActiveAndEnabled || controller == null) return false;
+
+            if (!MobileNPCNavMeshService.IsNearAnyPlayer(start, FarFromPlayersRadius))
+            {
+                output.Add(start);
+                output.Add(goal);
+                LastPathFailed = false;
+                diagnosticStatus = "far-from-players-straight";
+                return true;
+            }
 
             // NavMesh first. CalculatePath is cheap (no physics casts), so it has
             // its own short per-agent throttle and does NOT consume the shared
