@@ -179,14 +179,11 @@ namespace SDG.Unturned
 
 		private bool CanSafelyTreat()
 		{
-			// During active combat, use cover/retreat decisions before stopping to treat.
-			// Critical health is the exception: attempt treatment if a configured item exists.
-			if (vitals.CurrentHealth <= minimumHealthToTreatUnderFire)
+			// Treat only behind cover (or with no enemy). The brain moves the
+			// NPC to a hidden point first; critical HP with no cover = treat here.
+			if (brain == null)
 				return true;
-			if (brain == null || brain.Target == null)
-				return true;
-			return brain.CurrentGoal == MobileNPCTactics.Goal.SeekCover
-				|| brain.CurrentGoal == MobileNPCTactics.Goal.Retreat;
+			return brain.IsSafeToTreatServer(vitals.CurrentHealth <= minimumHealthToTreatUnderFire);
 		}
 
 		private bool HasConfiguredItem(ushort[] itemIDs)

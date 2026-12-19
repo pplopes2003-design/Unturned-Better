@@ -1007,6 +1007,49 @@ namespace SDG.Unturned
 			return selected;
 		}
 
+		private float nextHealingCoverRequestAt;
+		private bool lastHealingCoverRequestFound;
+
+		/// <summary>
+		/// 2026-12-19 (pedido do Pedro: "nao busca cover para se curar").
+		/// Pode tratar agora? Sim se nao ha inimigo, ou se o inimigo NAO tem
+		/// linha de visao ate o NPC e ele ja chegou onde ia. Senao pede um
+		/// ponto escondido no NavMesh e responde "ainda nao"; o NPC corre ate
+		/// la (gait Sprint de recuo) e so entao comeca a se curar.
+		/// Com vida critica e nenhum esconderijo encontrado, cura onde esta.
+		/// </summary>
+		public bool IsSafeToTreatServer(bool critical)
+		{
+			Transform threat = Target;
+			if (threat == null || tactics == null)
+				return true;
+			Vector3 chest = transform.position + Vector3.up * 1.3f;
+			bool exposed = !Physics.Linecast(threat.position + Vector3.up * 1.5f, chest,
+				RayMasks.BLOCK_SENTRY, QueryTriggerInteraction.Ignore);
+			bool stillMoving = (tactics.CurrentGoal == MobileNPCTactics.Goal.Retreat
+					|| tactics.CurrentGoal == MobileNPCTactics.Goal.SeekCover)
+				&& tactics.HasTacticalDestination
+				&& (tactics.TacticalDestination - transform.position).sqrMagnitude > 2.25f;
+			if (!exposed && !stillMoving)
+				return true;
+			if (Time.time >= nextHealingCoverRequestAt)
+			{
+				nextHealingCoverRequestAt = Time.time + 2f;
+				lastHealingCoverRequestFound = false;
+				if (CanAcceptServerInput
+					&& MobileNPCNavMeshService.TryFindRetreatPoint(transform.position,
+						threat.position, out Vector3 hidden)
+					&& tactics.TryStartHealingWithdrawal(hidden, Time.time))
+				{
+					lastHealingCoverRequestFound = true;
+					PublishDecisionIfChanged();
+					Debug.Log("[MobileNPCMedical] " + name + " is wounded and exposed: "
+						+ "moving to cover at " + hidden + " before treating.", this);
+				}
+			}
+			return critical && !lastHealingCoverRequestFound && !stillMoving;
+		}
+
 		public void ReportValidatedRetreatPoint(Vector3 safePoint)
 		{
 			if (!CanAcceptServerInput)

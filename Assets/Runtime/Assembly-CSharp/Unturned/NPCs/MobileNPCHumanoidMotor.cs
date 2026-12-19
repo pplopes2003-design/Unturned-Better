@@ -1239,7 +1239,12 @@ namespace SDG.Unturned
 						: routeWaypointIndex < routeWaypoints.Count - 1
 							? 0.49f : 1.0f)
 					&& Mathf.Abs(routeWaypoints[routeWaypointIndex].y - transform.position.y)
-					<= (hasPhysicalThresholdRoute
+					<= (IsFollowingNavMeshRoute
+						// NavMesh corners on stairs sit on the simplified
+						// surface, up to ~0.5 m off the real step: with 0.45
+						// the NPC never "arrived" and circled at the stairs.
+						? 1.1f
+						: hasPhysicalThresholdRoute
 						|| routeWaypointIndex < routeWaypoints.Count - 1
 							? 0.45f
 							: Mathf.Max(0.45f, characterController.stepOffset + 0.2f)))
@@ -5209,6 +5214,11 @@ namespace SDG.Unturned
 			return true;
 		}
 
+		// Last waypoint of the route that came from the Unity NavMesh (NaN = none).
+		private Vector3 navMeshRouteLastWaypoint = new Vector3(float.NaN, 0f, 0f);
+		private bool IsFollowingNavMeshRoute => routeWaypoints.Count > 0
+			&& routeWaypoints[routeWaypoints.Count - 1] == navMeshRouteLastWaypoint;
+
 		private bool TryBuildIndependentRoute(Vector3 destination)
 		{
 			if (Time.time < nativeNearObstructionRetryUntil
@@ -5223,6 +5233,15 @@ namespace SDG.Unturned
 
 			if (routeWaypoints.Count == 0)
 				return false;
+
+			// 2026-12-19 (escadas): a NavMesh route already avoids static walls,
+			// and on stairs the horizontal probe below hits the upper steps /
+			// stair underside and threw the valid route away for 6 s. Trust it.
+			bool fromNavMesh = independentRouteProvider.DiagnosticStatus == "unity-navmesh-route";
+			navMeshRouteLastWaypoint = fromNavMesh
+				? routeWaypoints[routeWaypoints.Count - 1] : new Vector3(float.NaN, 0f, 0f);
+			if (fromNavMesh)
+				return true;
 
 			// A globally calculated route may not contain a newly placed
 			// dresser, bed, cupboard or barricade. Reject only an IMMEDIATE,

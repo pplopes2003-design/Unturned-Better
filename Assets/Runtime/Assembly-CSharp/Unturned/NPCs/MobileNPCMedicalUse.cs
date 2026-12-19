@@ -119,10 +119,16 @@ namespace SDG.Unturned
 			// Do not interrupt an active fight or a higher-priority tactical action.
 			bool protectedTreatment = driver.CurrentGoal == MobileNPCTactics.Goal.SeekCover
 				|| driver.CurrentGoal == MobileNPCTactics.Goal.Retreat;
-			if ((driver.Target != null || driver.CurrentGoal != MobileNPCTactics.Goal.None)
+			if (driver.Target == null && driver.CurrentGoal != MobileNPCTactics.Goal.None
 				&& !protectedTreatment && vitals.HealthFraction > 0.25f)
 			{
 				nextAttemptTime = Time.time + retryInterval;
+				return;
+			}
+			// With an enemy: get behind cover first (see IsSafeToTreatServer).
+			if (!driver.IsSafeToTreatServer(vitals.HealthFraction <= 0.25f))
+			{
+				nextAttemptTime = Time.time + Mathf.Min(retryInterval, 1f);
 				return;
 			}
 

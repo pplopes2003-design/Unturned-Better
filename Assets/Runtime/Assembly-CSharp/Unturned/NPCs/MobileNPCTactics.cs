@@ -178,6 +178,23 @@ namespace SDG.Unturned
 			return true;
 		}
 
+		/// <summary>
+		/// Wounded NPC with medicine: go to a hidden, reachable point first and
+		/// treat there (the medical components wait until the NPC arrives).
+		/// </summary>
+		public bool TryStartHealingWithdrawal(Vector3 safePoint, float now)
+		{
+			if (!IsFinite(safePoint))
+				return false;
+			if (currentGoal == Goal.Retreat && hasTacticalDestination && now < goalDeadline)
+				return true;
+			currentGoal = Goal.Retreat;
+			tacticalDestination = safePoint;
+			hasTacticalDestination = true;
+			goalDeadline = now + RetreatDuration;
+			return true;
+		}
+
 		/// <summary>Accept a retreat point only after the host validates it as safe.</summary>
 		public bool ReportValidatedRetreatPoint(Vector3 safePoint, float now)
 		{

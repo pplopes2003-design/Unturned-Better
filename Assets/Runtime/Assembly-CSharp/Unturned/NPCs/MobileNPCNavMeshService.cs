@@ -253,6 +253,8 @@ namespace SDG.Unturned
             settings.overrideVoxelSize = true;
             settings.voxelSize = VoxelSize;
             settings.minRegionArea = 2f;
+            // Altura exata da superficie (escadas): cantos da rota ficam no degrau real.
+            settings.buildHeightMesh = true;
 
             pendingBounds = bounds;
             buildStartedAt = Time.realtimeSinceStartup;
