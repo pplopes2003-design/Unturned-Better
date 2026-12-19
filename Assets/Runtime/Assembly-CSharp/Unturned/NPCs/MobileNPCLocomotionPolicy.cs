@@ -51,15 +51,25 @@ namespace SDG.Unturned
                 desired = Gait.Walk;
             else if (situation.Flanking && situation.DestinationDistance > 4f)
                 desired = Gait.Sprint;
+            // 2026-12-19 (teste do Pedro: "so andam"): a regra antiga mandava
+            // ANDAR em todo combate a menos de 10 m do alvo e ir AGACHADO
+            // (Sneak) ate qualquer barulho, entao quase nunca corriam.
+            // Agora a distancia ate o DESTINO decide, como um jogador faria:
+            //  - avancando para um alvo/destino longe: corre;
+            //  - perto e vendo o alvo: anda (para conseguir atirar andando);
+            //  - investigando: corre se longe, anda no meio, agacha so no fim.
+            else if (situation.Pursuing && situation.DestinationDistance > 12f)
+                desired = Gait.Sprint;
+            else if (situation.Pursuing && !situation.TargetVisible
+                && situation.DestinationDistance > 5f)
+                desired = Gait.Sprint;
             else if (situation.Pursuing && !situation.NearTarget)
-                // A confirmed combat pursuit must close distance even when the
-                // enemy has just rounded a corner. Visibility determines aim,
-                // not whether the survivor is allowed to run along a valid route.
                 desired = Gait.Sprint;
             else if (situation.Stalking)
                 desired = Gait.Sneak;
             else if (situation.Investigating && !situation.TargetVisible)
-                desired = Gait.Sneak;
+                desired = situation.DestinationDistance > 20f ? Gait.Sprint
+                    : situation.DestinationDistance > 7f ? Gait.Walk : Gait.Sneak;
             else if (situation.Pursuing && !situation.TargetVisible && situation.NearTarget)
                 desired = Gait.Walk;
             else if (situation.InCover && !situation.TargetVisible)
