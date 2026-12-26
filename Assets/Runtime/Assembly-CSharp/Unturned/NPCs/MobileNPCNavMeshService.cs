@@ -38,7 +38,7 @@ namespace SDG.Unturned
         /// <summary>Espera depois que o jogador aparece, para as regioes ativarem.</summary>
         public static float FirstBakeDelaySeconds = 8f;
         /// <summary>Procura de janelas (passo 5). Desligada ate o motor saber pular.</summary>
-        public static bool WindowScanEnabled = false;
+        public static bool WindowScanEnabled = true;
 
         /// <summary>
         /// Mesma mascara com que o jogo move CharacterControllers: se o jogador
@@ -66,6 +66,8 @@ namespace SDG.Unturned
         private float anchorSeenAt = -1f;
         private float nextSummaryAt;
         private float nextWindowScanAt;
+        // So vale procurar janelas de novo se algum tile mudou desde o ultimo scan.
+        private bool tilesChangedSinceWindowScan;
         private int tilesBuiltSinceSummary;
         private long msSinceSummary;
         private long worstTileMs;
@@ -121,6 +123,8 @@ namespace SDG.Unturned
 
         internal static void DestroyForMapChange()
         {
+            MobileNPCWindowLinks.Clear();
+            MobileNPCWindowLinks.ForgetFailures();
             if (instance != null)
             {
                 Destroy(instance.gameObject);
@@ -226,9 +230,11 @@ namespace SDG.Unturned
                 // Anel completo: apagar tiles longe de todos, um por vez.
                 ForgetOneFarTile();
                 nextTileAt = now + 0.5f;
-                if (WindowScanEnabled && now >= nextWindowScanAt)
+                if (WindowScanEnabled && tilesChangedSinceWindowScan && now >= nextWindowScanAt)
                 {
-                    nextWindowScanAt = now + 30f;
+                    // Um scan (~0,1 s) por anel novo, no maximo 1 a cada 15 s.
+                    nextWindowScanAt = now + 15f;
+                    tilesChangedSinceWindowScan = false;
                     MobileNPCWindowLinks.Rebuild(NavMesh.CalculateTriangulation(), CurrentBounds);
                 }
             }
@@ -313,6 +319,7 @@ namespace SDG.Unturned
             }
             NavMeshBuilder.UpdateNavMeshData(navMeshData, buildSettings, sources, build);
             builtTiles[key] = height;
+            tilesChangedSinceWindowScan = true;
             long ms = watch.ElapsedMilliseconds;
             ++tilesBuiltSinceSummary;
             msSinceSummary += ms;

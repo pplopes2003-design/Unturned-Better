@@ -1394,7 +1394,10 @@ namespace SDG.Unturned
 				// Routes are snapshots of the scene. If a door closes or an entity blocks
 				// the next segment after planning, discard the stale route and try again
 				// through the existing cooldown-limited detour path.
+				// A window segment always "hits" the sill: that is the point.
+				// The window-crossing logic owns it (and has its own timeout).
 				if (routeWaypointIndex < routeWaypoints.Count
+					&& !windowCrossingActive
 					&& Time.time >= nextPlannedRouteValidationTime)
 				{
 					// Retest a route only periodically; moving actors and doors
@@ -1818,8 +1821,11 @@ namespace SDG.Unturned
 			// geometrical necessity exposes the NPC in an incoherent stationary
 			// pose, especially when shots are merely passing nearby.
 			// Keep the real crouched capsule only for a validated low opening.
-			UpdateCrouchStance(!isPlannedJumping && !IsTraversingLadder
-				&& !isUnderwater && verifiedLowOpening);
+			UpdateWindowCrossingServer();
+			// Window crossing (2026-12-26): crouch while approaching the sill
+			// and stay crouched in the air, so the lower capsule fits the opening.
+			UpdateCrouchStance((!isPlannedJumping || windowVaultInProgress) && !IsTraversingLadder
+				&& !isUnderwater && (verifiedLowOpening || WantsWindowCrouch));
 			// Retreat and cover dashes are survival actions: never reduce
 			// them to walking because the optional pursuit-running toggle is off.
 			bool urgentDefensiveSprint = brainDriver.CurrentGoal == MobileNPCTactics.Goal.Retreat
@@ -1927,6 +1933,8 @@ namespace SDG.Unturned
 				// the one costed ground/door/ladder arbitration below selects a
 				// direction, then TryBeginPlannedLowJump / TryBeginVaultJump
 				// validate the actual capsule trajectory and landing.
+				if (TryBeginWindowVaultServer(groundedBeforeMove))
+					wantedToMove = true;
 				Vector3 chosenJumpDirection = Vector3.zero;
 				if (!isPlannedJumping && !IsTraversingLadder
 					&& hasDestination && groundedBeforeMove
@@ -2044,7 +2052,9 @@ namespace SDG.Unturned
 					ZombieManager.alertZombiesToNoise(transform.position, audibleRadius);
 			}
 			RecordActualMovementAndJourneyOutcome(hasDestination, destination, isUnderwater);
-			UpdateStuckRecovery(!ladderMovingThisFrame
+			// Pushing against a window sill before the jump is not "stuck":
+			// the window crossing has its own timeout (WindowCrossingTimeout).
+			UpdateStuckRecovery(!ladderMovingThisFrame && !windowCrossingActive
 				&& wantedToMove, deltaTime, isUnderwater);
 		}
 
@@ -2758,9 +2768,9 @@ namespace SDG.Unturned
 		/// No dedicated Vault animation, script-driven ascent, or teleport.
 		/// Another jump can occur only after real ground contact and cooldown.
 		/// </summary>
-		private bool TryBeginVaultJump(Vector3 desired, Vector3 currentGoal)
+		private bool TryBeginVaultJump(Vector3 desired, Vector3 currentGoal, bool allowCrouched = false)
 		{
-			if (vaultTraversal == null || physicallyCrouched || isPlannedJumping
+			if (vaultTraversal == null || (physicallyCrouched && !allowCrouched) || isPlannedJumping
 				|| Time.time < nextJumpTime || Physics.gravity.y >= -1f)
 				return false;
 			float acceleration = Mathf.Abs(Physics.gravity.y)
@@ -2792,6 +2802,85 @@ namespace SDG.Unturned
 
 			ClearWalkingPlanForVerifiedJump(currentGoal);
 			suppressJourneyUntil = Time.time + plan.MaximumDuration + 0.3f;
+			return true;
+		}
+
+		// ---- Travessia de janela (2026-12-26) ----
+		// O NavMesh liga os dois lados de uma janela com um link (MobileNPCWindowLinks).
+		// Uma rota por ali tem os dois pontos do link em seguida. Quando o NPC
+		// chega perto do primeiro, ele agacha e usa o MESMO pulo fisico do vault
+		// (gravidade + CharacterController, sem teleporte). Se nao conseguir em
+		// alguns segundos, a janela sai das rotas e ele replaneja (porta etc.).
+		private bool windowCrossingActive;
+		private MobileNPCWindowLinks.Crossing windowCrossing;
+		private float windowCrossingStartedAt;
+		private bool windowVaultInProgress;
+		public static float WindowCrossingTimeout = 6f;
+
+		private bool WantsWindowCrouch => windowVaultInProgress
+			|| (windowCrossingActive && PlanarDistanceSquared(transform.position, windowCrossing.From) < 1.8f * 1.8f);
+
+		private void UpdateWindowCrossingServer()
+		{
+			if (isPlannedJumping)
+				return; // durante o pulo, manter o estado (agachado)
+			if (windowVaultInProgress)
+			{
+				windowVaultInProgress = false;
+				windowCrossingActive = false;
+				bool crossed = PlanarDistanceSquared(transform.position, windowCrossing.To)
+					< PlanarDistanceSquared(transform.position, windowCrossing.From);
+				Debug.Log("[MobileNPCWindow] " + name + (crossed ? " pulou a janela." : " pulo da janela nao passou.")
+					+ " de=" + windowCrossing.From + " para=" + windowCrossing.To);
+				return;
+			}
+			if (!MobileNPCWindowLinks.CreateLinks || !IsFollowingNavMeshRoute
+				|| routeWaypointIndex >= routeWaypoints.Count)
+			{
+				windowCrossingActive = false;
+				return;
+			}
+			Vector3 target = routeWaypoints[routeWaypointIndex];
+			if (windowCrossingActive)
+			{
+				if (PlanarDistanceSquared(target, windowCrossing.To) > 0.36f)
+				{
+					windowCrossingActive = false; // a rota mudou
+					return;
+				}
+				if (Time.time - windowCrossingStartedAt > WindowCrossingTimeout)
+				{
+					MobileNPCWindowLinks.MarkFailed(windowCrossing);
+					windowCrossingActive = false;
+					routeWaypoints.Clear();
+					routeWaypointIndex = 0;
+					nextDetourAttemptTime = Time.time + 0.2f;
+				}
+				return;
+			}
+			if (MobileNPCWindowLinks.TryFindCrossingTo(transform.position, target, out windowCrossing))
+			{
+				windowCrossingActive = true;
+				windowCrossingStartedAt = Time.time;
+			}
+		}
+
+		private bool TryBeginWindowVaultServer(bool grounded)
+		{
+			if (!windowCrossingActive || windowVaultInProgress || isPlannedJumping || !grounded
+				|| !physicallyCrouched || IsTraversingLadder || Time.time < nextJumpTime
+				|| PlanarDistanceSquared(transform.position, windowCrossing.From) > 1.1f * 1.1f)
+				return false;
+			Vector3 direction = windowCrossing.To - windowCrossing.From;
+			direction.y = 0f;
+			if (direction.sqrMagnitude < 0.04f)
+				return false;
+			direction.Normalize();
+			// O plano do pulo exige um objetivo ALEM do ponto de pouso.
+			Vector3 goalBeyond = windowCrossing.To + direction * 2f;
+			if (!TryBeginVaultJump(direction * 2f, goalBeyond, true))
+				return false;
+			windowVaultInProgress = true;
 			return true;
 		}
 

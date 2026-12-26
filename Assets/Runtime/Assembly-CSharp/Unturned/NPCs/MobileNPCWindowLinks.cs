@@ -27,7 +27,7 @@ namespace SDG.Unturned
         /// false ate o motor saber atravessar agachado. Com true, rotas podem
         /// passar por janelas e um NPC sem suporte ficaria preso no parapeito.
         /// </summary>
-        public static bool CreateLinks = false;
+        public static bool CreateLinks = true;
         public static int MaximumWindowsPerBake = 150;
 
         public struct Window
@@ -45,6 +45,82 @@ namespace SDG.Unturned
         private static readonly Vector3[] corners = new Vector3[128];
 
         public static IReadOnlyList<Window> Windows => windows;
+
+        /// <summary>Uma travessia orientada: de From (lado do NPC) para To.</summary>
+        public struct Crossing
+        {
+            public Vector3 From;
+            public Vector3 To;
+            public int Index;
+            public long Key;
+        }
+
+        // Janelas onde um NPC tentou e nao conseguiu pular (vao baixo demais,
+        // grade, vidro...). Ficam fora dos proximos scans ate trocar de mapa.
+        private static readonly HashSet<long> failedWindows = new HashSet<long>();
+
+        private static long PositionKey(Vector3 p)
+        {
+            int x = Mathf.RoundToInt(p.x * 2f);
+            int z = Mathf.RoundToInt(p.z * 2f);
+            return ((long)x << 32) | (uint)z;
+        }
+
+        private static long WindowKey(Window w)
+        {
+            // Mesma chave nos dois sentidos: usa o ponto "menor" primeiro.
+            long a = PositionKey(w.Inside);
+            long b = PositionKey(w.Outside);
+            return a < b ? a * 31 + b : b * 31 + a;
+        }
+
+        /// <summary>
+        /// O NPC em <paramref name="position"/> vai para o ponto de rota
+        /// <paramref name="target"/>: isso atravessa uma janela conhecida?
+        /// (rotas do NavMesh por um link tem os dois pontos do link seguidos).
+        /// </summary>
+        public static bool TryFindCrossingTo(Vector3 position, Vector3 target, out Crossing crossing)
+        {
+            crossing = default(Crossing);
+            for (int i = 0; i < windows.Count; ++i)
+            {
+                Window w = windows[i];
+                bool forward = PlanarSq(target, w.Outside) < 0.36f && PlanarSq(position, w.Inside) < 2.6f * 2.6f;
+                bool backward = PlanarSq(target, w.Inside) < 0.36f && PlanarSq(position, w.Outside) < 2.6f * 2.6f;
+                if (!forward && !backward)
+                    continue;
+                crossing.From = forward ? w.Inside : w.Outside;
+                crossing.To = forward ? w.Outside : w.Inside;
+                crossing.Index = i;
+                crossing.Key = WindowKey(w);
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>Tira a janela das rotas (todos os NPCs) depois de um pulo que falhou.</summary>
+        public static void MarkFailed(Crossing crossing)
+        {
+            failedWindows.Add(crossing.Key);
+            // Procura pela chave (um novo scan pode ter mudado os indices).
+            for (int i = 0; i < windows.Count && i < links.Count; ++i)
+                if (WindowKey(windows[i]) == crossing.Key && links[i].valid)
+                    links[i].Remove();
+            Debug.Log("[MobileNPCWindow] Janela " + crossing.From + " -> " + crossing.To
+                + " marcada como impossivel de pular; fica fora das rotas ate trocar de mapa.");
+        }
+
+        public static void ForgetFailures()
+        {
+            failedWindows.Clear();
+        }
+
+        private static float PlanarSq(Vector3 a, Vector3 b)
+        {
+            float dx = a.x - b.x;
+            float dz = a.z - b.z;
+            return dx * dx + dz * dz;
+        }
 
         private const int SolidMask = RayMasks.LARGE | RayMasks.MEDIUM | RayMasks.BARRICADE
             | RayMasks.STRUCTURE | RayMasks.ENVIRONMENT;
@@ -204,7 +280,8 @@ namespace SDG.Unturned
                 SolidMask, QueryTriggerInteraction.Ignore))
                 return;
             float sillHeight = top.point.y - floor.y;
-            if (sillHeight < 0.5f || sillHeight > 1.15f)
+            // Mesmo limite do pulo real (MobileNPCVaultTraversal aceita 0,42-1,02 m).
+            if (sillHeight < 0.5f || sillHeight > 1.0f)
                 return;
 
             // 2. Vao livre acima do parapeito, no centro e 0,3 m para cada lado.
@@ -226,7 +303,8 @@ namespace SDG.Unturned
             NavMeshHit far;
             if (!NavMesh.SamplePosition(beyond, out far, 0.7f, NavMesh.AllAreas))
                 return;
-            if (Mathf.Abs(far.position.y - floor.y) > 0.6f)
+            // O pulo so pousa em chao quase na mesma altura (0,22 m).
+            if (Mathf.Abs(far.position.y - floor.y) > 0.2f)
                 return;
             Vector3 across = far.position - floor;
             across.y = 0f;
@@ -245,7 +323,10 @@ namespace SDG.Unturned
                     return;
             }
 
-            windows.Add(new Window { Inside = floor, Outside = far.position, SillHeight = sillHeight });
+            Window found = new Window { Inside = floor, Outside = far.position, SillHeight = sillHeight };
+            if (failedWindows.Contains(WindowKey(found)))
+                return;
+            windows.Add(found);
         }
     }
 }
