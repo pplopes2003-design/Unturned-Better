@@ -134,6 +134,149 @@ namespace SDG.Unturned
 			}
 		}
 
+		/// <summary>Finds the authoritative ID for a physical item drop.</summary>
+		public static bool TryGetWorldItemInstanceID(InteractableItem item, out uint instanceID)
+		{
+			instanceID = 0;
+			if (!Provider.isServer || regions == null || item == null || item.transform == null
+				|| !Regions.tryGetCoordinate(item.transform.position, out byte x, out byte y))
+			{
+				return false;
+			}
+			ItemRegion region = regions[x, y];
+			if (region == null) return false;
+			for (int i = 0; i < region.drops.Count; ++i)
+			{
+				ItemDrop drop = region.drops[i];
+				if (drop != null && drop.interactableItem == item && drop.model != null)
+				{
+					instanceID = drop.instanceID;
+					return true;
+				}
+			}
+			return false;
+		}
+
+		/// <summary>
+		/// Transfer only a real, physically present drop within arm's reach.
+		/// Proximity is measured from the actor's feet in X/Z and from hand/
+		/// eye height in 3D: items on tables were unfairly rejected when
+		/// the entire vertical rise was measured from the NPC's feet.
+		/// </summary>
+		public static bool TryTransferWorldItemToMobileNPCServer(uint instanceID, Vector3 npcPosition,
+			float maximumDistance, MobileNPCInventory inventory)
+		{
+			return TryTransferWorldItemToMobileNPCServer(instanceID, npcPosition,
+				maximumDistance, inventory, out _);
+		}
+
+		/// <summary>
+		/// Diagnostic overload reports the exact rejected server-side gate.
+		/// The item's unique instance and authoritative ItemRegion remain the
+		/// sole source of ownership; success stores exactly once before removal.
+		/// </summary>
+		public static bool TryTransferWorldItemToMobileNPCServer(uint instanceID, Vector3 npcPosition,
+			float maximumDistance, MobileNPCInventory inventory, out string failureReason)
+		{
+			failureReason = null;
+			if (!Provider.isServer || regions == null || inventory == null || !inventory.HasSpace
+				|| instanceID == 0 || float.IsNaN(maximumDistance) || float.IsInfinity(maximumDistance)
+				|| maximumDistance < 0.5f || maximumDistance > 3f
+				|| float.IsNaN(npcPosition.x) || float.IsInfinity(npcPosition.x)
+				|| float.IsNaN(npcPosition.y) || float.IsInfinity(npcPosition.y)
+				|| float.IsNaN(npcPosition.z) || float.IsInfinity(npcPosition.z)
+				|| (inventory.transform.position - npcPosition).sqrMagnitude > 0.25f
+				|| !Regions.checkSafe(npcPosition))
+			{
+				failureReason = "invalid server, inventory or actor position";
+				return false;
+			}
+
+			// Hard cap independent of inspector settings. Hand reach must not
+			// turn into remotely vacuuming items from other rooms.
+			float reach = Mathf.Min(maximumDistance, 2.0f);
+			float reachSqr = reach * reach;
+			for (byte x = 0; x < Regions.WORLD_SIZE; ++x)
+			{
+				for (byte y = 0; y < Regions.WORLD_SIZE; ++y)
+				{
+					ItemRegion region = regions[x, y];
+					if (region == null) continue;
+					for (int index = 0; index < region.items.Count; ++index)
+					{
+						ItemData data = region.items[index];
+						if (data == null || data.instanceID != instanceID) continue;
+
+						// An authoritative item may exist in a not-yet-streamed region.
+						// Physical NPC pickup requires the corresponding active native
+						// world drop, not only a record or a radio report.
+						InteractableItem worldItem = null;
+						Vector3 itemPosition = data.point;
+						for (int dropIndex = 0; dropIndex < region.drops.Count; ++dropIndex)
+						{
+							ItemDrop drop = region.drops[dropIndex];
+							if (drop == null || drop.instanceID != instanceID || drop.model == null)
+								continue;
+							worldItem = drop.interactableItem;
+							itemPosition = drop.model.position;
+							break;
+						}
+						if (worldItem == null || !worldItem.gameObject.activeInHierarchy)
+						{
+							failureReason = "native world drop not present";
+							return false;
+						}
+						if (data.item == null || worldItem.jar == null
+							|| worldItem.jar.item == null
+							|| worldItem.jar.item.id != data.item.id)
+						{
+							failureReason = "visual drop and authoritative stored item disagree";
+							return false;
+						}
+						Vector3 offset = itemPosition - npcPosition;
+						float heightDifference = Mathf.Abs(offset.y);
+						offset.y = 0f;
+						if (offset.sqrMagnitude > reachSqr || heightDifference > 2.1f)
+						{
+							failureReason = "item outside horizontal/vertical pickup reach";
+							return false;
+						}
+						// Validate actual hand-to-item reach, not just feet/planar
+						// distance. Same-floor furniture is allowed, other-floor
+						// pickups still need an unobstructed physical sightline.
+						Vector3 eyes = npcPosition + Vector3.up * 1.45f;
+						Vector3 dropPoint = itemPosition + Vector3.up * 0.23f;
+						float handRange = reach + 0.5f;
+						if ((dropPoint - eyes).sqrMagnitude > handRange * handRange)
+						{
+							failureReason = "item beyond hand reach";
+							return false;
+						}
+						if (!MobileNPCUsefulLootVision.CanSeeWorldDropServer(
+							worldItem, inventory.transform, handRange,
+							requireRadioUsefulCategory: false))
+						{
+							failureReason = "item occluded or no longer registered";
+							return false;
+						}
+						if (!inventory.TryStoreTransferredItem(data.item))
+						{
+							failureReason = "inventory rejected item";
+							return false;
+						}
+
+						region.items.RemoveAt(index);
+						SendDestroyItem.Invoke(ENetReliability.Reliable,
+							Regions.GatherClientConnections(x, y, ITEM_REGIONS),
+							x, y, instanceID, false);
+						return true;
+					}
+				}
+			}
+			failureReason = "instance missing from authoritative item regions";
+			return false;
+		}
+
 		public static void takeItem(Transform item, byte to_x, byte to_y, byte to_rot, byte to_page)
 		{
 			byte x;
@@ -152,6 +295,56 @@ namespace SDG.Unturned
 					}
 				}
 			}
+		}
+
+		/// <summary>
+		/// Spawn a real world drop from a deceased mobile NPC inventory, returning
+		/// success ONLY after authoritative ItemRegion storage succeeds.
+		/// Unlike the legacy void dropItem method this has a commit result, so
+		/// the NPC may keep its item if a spawn hook rejects the transfer.
+		/// Never invent a drop or call this from a client.
+		/// </summary>
+		public static bool TryDropMobileNPCItemServer(Item item, Vector3 position)
+		{
+			if (!Provider.isServer || regions == null || manager == null
+				|| item == null || item.id == 0
+				|| float.IsNaN(position.x) || float.IsInfinity(position.x)
+				|| float.IsNaN(position.y) || float.IsInfinity(position.y)
+				|| float.IsNaN(position.z) || float.IsInfinity(position.z)
+				|| !Regions.checkSafe(position)
+				|| !Level.checkSafeIncludingClipVolumes(position))
+				return false;
+
+			ItemAsset asset = item.GetAsset();
+			if (asset == null || asset.isPro)
+				return false;
+
+			// Small, bounded scatter next to the corpse, never huge world searches.
+			position.x += Random.Range(-0.32f, 0.32f);
+			position.z += Random.Range(-0.32f, 0.32f);
+			if (position.y > 0f && Physics.SphereCast(
+				new Ray(position + Vector3.up, Vector3.down), 0.1f,
+				out RaycastHit floor, 16f, RayMasks.BLOCK_ITEM,
+				QueryTriggerInteraction.Ignore))
+				position.y = floor.point.y;
+
+			bool shouldAllow = true;
+			onServerSpawningItemDrop?.Invoke(item, ref position, ref shouldAllow);
+			if (!shouldAllow || !Regions.checkSafe(position)
+				|| !Level.checkSafeIncludingClipVolumes(position)
+				|| !Regions.tryGetCoordinate(position, out byte x, out byte y)
+				|| regions[x, y] == null)
+				return false;
+
+			// This is the single server commit point. Caller may remove the
+			// corresponding inventory slot only if this returns true.
+			ItemData itemData = new ItemData(item, ++instanceCount, position, true);
+			regions[x, y].items.Add(itemData);
+			SendItem.Invoke(ENetReliability.Reliable,
+				Regions.GatherClientConnections(x, y, ITEM_REGIONS),
+				x, y, item.id, item.amount, item.quality, item.state,
+				position, itemData.instanceID, true);
+			return true;
 		}
 
 		public static void dropItem(Item item, Vector3 point, bool playEffect, bool isDropped, bool wideSpread)

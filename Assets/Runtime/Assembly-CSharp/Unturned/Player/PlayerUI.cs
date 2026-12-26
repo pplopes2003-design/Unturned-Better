@@ -1362,6 +1362,12 @@ namespace SDG.Unturned
 
 		private void escapeMenu()
 		{
+			// Consume Escape for the local mobile NPC dialogue before the
+			// native pause/dashboard branch. Otherwise the HUD gets hidden
+			// behind a pause screen while the mobile dialogue is still active.
+			if (MobileNPCInteractionController.TryCloseOnEscape())
+				return;
+
 			// Pause sub-menus are available whether dead or alive.
 			if (MenuConfigurationOptionsUI.active)
 			{
@@ -2137,7 +2143,7 @@ namespace SDG.Unturned
 			else
 			{
 				// This should be untangled. :(
-				shouldBlur = (window.showCursor && !usingCustomModal && !MenuConfigurationGraphicsUI.active && !PlayerNPCDialogueUI.active && !PlayerNPCQuestUI.active && !PlayerNPCVendorUI.active && !PlayerWorkzoneUI.active) || (SDG.Framework.Water.WaterUtility.isPointUnderwater(MainCamera.instance.transform.position) && (Player.LocalPlayer.clothing.glassesAsset == null || !Player.LocalPlayer.clothing.glassesAsset.proofWater));
+				shouldBlur = (window.showCursor && !usingCustomModal && !MenuConfigurationGraphicsUI.active && !PlayerNPCDialogueUI.active && !PlayerNPCQuestUI.active && !PlayerNPCVendorUI.active && !MobileNPCInteractionController.IsDialogOpenFor(Player.LocalPlayer) && !PlayerWorkzoneUI.active) || (SDG.Framework.Water.WaterUtility.isPointUnderwater(MainCamera.instance.transform.position) && (Player.LocalPlayer.clothing.glassesAsset == null || !Player.LocalPlayer.clothing.glassesAsset.proofWater));
 			}
 
 			UnturnedPostProcess.instance.SetIsMainBlurEnabled(shouldBlur);
@@ -2211,7 +2217,7 @@ namespace SDG.Unturned
 
 			tickInput();
 
-			bool newShowCursor = Player.LocalPlayer.inPluginModal || PlayerPauseUI.active || MenuConfigurationOptionsUI.active || MenuConfigurationDisplayUI.active || MenuConfigurationGraphicsUI.active || MenuConfigurationControlsUI.active || PlayerPauseUI.audioMenu.active || PlayerDashboardUI.active || PlayerDeathUI.active || PlayerLifeUI.chatting || PlayerLifeUI.gesturing || PlayerBarricadeSignUI.active || boomboxUI.active || PlayerBarricadeLibraryUI.active || mannequinUI.active || browserRequestUI.isActive || PlayerNPCDialogueUI.active || PlayerNPCQuestUI.active || PlayerNPCVendorUI.active || (PlayerWorkzoneUI.active && !InputEx.GetKey(ControlsSettings.secondary)) || isLocked;
+			bool newShowCursor = Player.LocalPlayer.inPluginModal || PlayerPauseUI.active || MenuConfigurationOptionsUI.active || MenuConfigurationDisplayUI.active || MenuConfigurationGraphicsUI.active || MenuConfigurationControlsUI.active || PlayerPauseUI.audioMenu.active || PlayerDashboardUI.active || PlayerDeathUI.active || PlayerLifeUI.chatting || PlayerLifeUI.gesturing || PlayerBarricadeSignUI.active || boomboxUI.active || PlayerBarricadeLibraryUI.active || mannequinUI.active || browserRequestUI.isActive || PlayerNPCDialogueUI.active || PlayerNPCQuestUI.active || PlayerNPCVendorUI.active || MobileNPCInteractionController.IsDialogOpenFor(Player.LocalPlayer) || (PlayerWorkzoneUI.active && !InputEx.GetKey(ControlsSettings.secondary)) || isLocked;
 			// Using custom modal disables blur, so only true when not showing cursor from another system.
 			usingCustomModal = !newShowCursor & inputWantsCustomModal;
 			newShowCursor |= inputWantsCustomModal;

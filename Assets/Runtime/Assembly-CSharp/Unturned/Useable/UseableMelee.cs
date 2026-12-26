@@ -255,7 +255,28 @@ namespace SDG.Unturned
 				Ray ray = new Ray(player.look.aim.position, player.look.aim.forward);
 				RaycastInfo info = DamageTool.raycast(ray, ((ItemWeaponAsset) player.equipment.asset).range, RayMasks.DAMAGE_CLIENT, ignorePlayer: player);
 
-				if (info.player != null && equippedMeleeAsset.playerDamageMultiplier.damage > 1 && (DamageTool.isPlayerAllowedToDamagePlayer(player, info.player) || equippedMeleeAsset.bypassAllowedToDamagePlayer))
+				// RaycastInfo exposes collider and transform. Prefer the actual
+				// hit collider for mobile NPC body-part detection; use the
+				// RaycastInfo transform when there is no physical collider.
+				Transform meleeHitTransform = info.collider != null ? info.collider.transform
+					: info.transform;
+				MobileNPCHumanoidVitals mobileNPCVitals = meleeHitTransform != null
+					? meleeHitTransform.GetComponentInParent<MobileNPCHumanoidVitals>()
+					: null;
+				if (mobileNPCVitals != null && !mobileNPCVitals.IsDead && equippedMeleeAsset.zombieOrPlayerDamageMultiplier.multiply(
+					mobileNPCVitals.ResolveBodyPartAtWorldPoint(info.point, meleeHitTransform) == MobileNPCInjurySystem.BodyPart.Head
+						? ELimb.SKULL : info.limb) > 1)
+				{
+					if (Provider.provider.statisticsService.userStatisticsService.getStatistic("Accuracy_Hit", out data))
+					{
+						Provider.provider.statisticsService.userStatisticsService.setStatistic("Accuracy_Hit", data + 1);
+					}
+					PlayerUI.hitmark(info.point, false,
+						mobileNPCVitals.ResolveBodyPartAtWorldPoint(info.point, meleeHitTransform)
+						== MobileNPCInjurySystem.BodyPart.Head
+						? EPlayerHit.CRITICAL : EPlayerHit.ENTITIY);
+				}
+				else if (info.player != null && equippedMeleeAsset.playerDamageMultiplier.damage > 1 && (DamageTool.isPlayerAllowedToDamagePlayer(player, info.player) || equippedMeleeAsset.bypassAllowedToDamagePlayer))
 				{
 					if (Provider.provider.statisticsService.userStatisticsService.getStatistic("Accuracy_Hit", out data))
 					{
@@ -505,7 +526,17 @@ namespace SDG.Unturned
 
 				ERagdollEffect ragdollEffect = player.equipment.getUseableRagdollEffect();
 
-				if (info.type != ERaycastInfoType.NONE && info.type != ERaycastInfoType.SKIP)
+				// A custom mobile NPC is not a native Player/Zombie raycast type.
+				// The vanilla NONE gate used to discard a valid melee hit after
+				// showing a client hitmarker. Bypass ONLY when a trusted server
+				// ray confirms the FIRST collision is a real NPC anatomical hitbox.
+				Transform verifiedMobileNPCHit = null;
+				bool verifiedMobileNPCMelee = info.type == ERaycastInfoType.NONE
+					&& MobileNPCDamageBridge.TryResolvePhysicalServerHit(
+						player.look.aim.position, info.point, equippedMeleeAsset.range,
+						out verifiedMobileNPCHit);
+				if ((info.type != ERaycastInfoType.NONE && info.type != ERaycastInfoType.SKIP)
+					|| verifiedMobileNPCMelee)
 				{
 					if (Provider.modeConfigData.Items.ShouldWeaponTakeDamage && player.equipment.quality > 0 && Random.value < ((ItemWeaponAsset) player.equipment.asset).durability)
 					{
@@ -522,7 +553,44 @@ namespace SDG.Unturned
 					}
 				}
 
-				if (info.type == ERaycastInfoType.PLAYER)
+				// The server's authoritative melee raycast stores the actual hit collider
+				// separately from info.transform. NPC hitboxes are custom colliders and can
+				// have ERaycastInfoType.NONE, so resolve their owner before the vanilla type switch.
+				Transform authoritativeMeleeHit = verifiedMobileNPCMelee
+					? verifiedMobileNPCHit
+					: info.colliderTransform != null ? info.colliderTransform : info.transform;
+				// A local mobile-NPC melee hit can be encoded as raycast NONE.
+				// Verify the FIRST physical impact server-side rather than
+				// inventing NPC health loss from the client's hitmarker.
+				if (authoritativeMeleeHit == null
+					|| authoritativeMeleeHit.GetComponentInParent<MobileNPCHumanoidVitals>() == null)
+				{
+					MobileNPCDamageBridge.TryResolvePhysicalServerHit(
+						player.look.aim.position, info.point,
+						equippedMeleeAsset.range, out authoritativeMeleeHit);
+				}
+				MobileNPCHumanoidVitals mobileNPCVitals = authoritativeMeleeHit != null
+					? authoritativeMeleeHit.GetComponentInParent<MobileNPCHumanoidVitals>()
+					: null;
+				if (mobileNPCVitals != null)
+				{
+					if (Provider.isServer && !mobileNPCVitals.IsDead)
+					{
+						MobileNPCInjurySystem.BodyPart hitPart = mobileNPCVitals.ResolveBodyPartAtWorldPoint(info.point, authoritativeMeleeHit);
+						ELimb effectiveLimb = hitPart == MobileNPCInjurySystem.BodyPart.Head
+							? ELimb.SKULL : ELimb.SPINE;
+						float mobileNPCDamage = equippedMeleeAsset.zombieOrPlayerDamageMultiplier.multiply(effectiveLimb) * times;
+						// Zero-damage melee tools must not become damaging merely because
+						// the target is a mobile NPC. Preserve weapon damage scaling.
+						if (!float.IsNaN(mobileNPCDamage) && !float.IsInfinity(mobileNPCDamage)
+							&& mobileNPCDamage > 0f)
+						{
+							mobileNPCVitals.ApplyValidatedWeaponImpactServer(mobileNPCDamage,
+								info.point, info.direction, player.transform, false, authoritativeMeleeHit);
+						}
+					}
+				}
+				else if (info.type == ERaycastInfoType.PLAYER)
 				{
 					if (info.player != null)
 					{
