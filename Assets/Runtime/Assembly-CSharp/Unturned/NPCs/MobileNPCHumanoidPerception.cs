@@ -97,6 +97,10 @@ namespace SDG.Unturned
 			}
 
 			nextScanTime = Time.time + Mathf.Max(0.02f, scanInterval);
+			// LOD (2026-12-26): longe de todos os jogadores, olhar ao redor 1x por
+			// segundo basta (os raycasts de visao sao o custo principal aqui).
+			if (motor != null && motor.IsFarFromPlayersLod)
+				nextScanTime = Time.time + Mathf.Max(1f, scanInterval);
 			// Scope observation requires real physical steadiness.
 			if ((motor != null && motor.IsMoving) || rangedCombat == null
 				|| rangedCombat.OpticZoom < 2.5f)

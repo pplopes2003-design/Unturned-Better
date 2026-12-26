@@ -141,7 +141,9 @@ namespace SDG.Unturned
             buildSettings.overrideTileSize = true;
             buildSettings.tileSize = TileVoxels;
             buildSettings.minRegionArea = 2f;
-            buildSettings.buildHeightMesh = true;
+            // Height mesh nao e usado (sem NavMeshAgent) e e incompativel com
+            // preserveTilesOutsideBounds, que o streaming por tiles precisa.
+            buildSettings.buildHeightMesh = false;
             navMeshData = new NavMeshData(0);
             navMeshInstance = NavMesh.AddNavMeshData(navMeshData);
         }
@@ -269,13 +271,28 @@ namespace SDG.Unturned
             return new Bounds(center, new Vector3(size, VolumeHeight, size));
         }
 
+        private Bounds TallTileBounds(long key, float centerHeight)
+        {
+            Bounds b = TileBounds(key, centerHeight, -0.05f);
+            b.size = new Vector3(b.size.x, 1000f, b.size.z);
+            return b;
+        }
+
         private void BuildTile(long key, float height)
         {
             Stopwatch watch = Stopwatch.StartNew();
             // Coleta um pouco alem do tile (geometria na borda), mas o build
             // usa a caixa um pouco MENOR que o tile, para tocar so este tile.
             Bounds collect = TileBounds(key, height, -2f);
-            Bounds build = TileBounds(key, height, 0.05f);
+            // preserveTilesOutsideBounds so recalcula tiles que ficam INTEIROS dentro
+            // da caixa: ela e um pouco MAIOR que o tile (vizinhos so encostam, e ficam
+            // intactos). O primeiro build (sem dados ainda) grava as configuracoes no
+            // NavMeshData; dai em diante cada build mexe so no proprio tile.
+            Bounds build = TileBounds(key, height, -0.05f);
+            // A caixa de build so precisa ser alta para conter o tile "inteiro"
+            // tambem na vertical; a geometria ja vem limitada pela coleta (80 m).
+            build.size = new Vector3(build.size.x, 1000f, build.size.z);
+            buildSettings.preserveTilesOutsideBounds = hasBuiltOnce;
             int mask = PhysicalLayerMask | (IncludeAuthoredNavLayer ? RayMasks.NAVMESH : 0);
             sources.Clear();
             markups.Clear();
@@ -344,8 +361,9 @@ namespace SDG.Unturned
             {
                 long key = forgetScratch[i];
                 // Build sem fontes = tile vazio (apaga o NavMesh dali).
+                buildSettings.preserveTilesOutsideBounds = true;
                 NavMeshBuilder.UpdateNavMeshData(navMeshData, buildSettings, emptySources,
-                    TileBounds(key, builtTiles[key], 0.05f));
+                    TallTileBounds(key, builtTiles[key]));
                 builtTiles.Remove(key);
             }
         }

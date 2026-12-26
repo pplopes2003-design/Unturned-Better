@@ -619,6 +619,14 @@ namespace SDG.Unturned
 			}
 		}
 
+		/// <summary>Intervalo do motor para NPCs longe de todos os jogadores.</summary>
+		public static float FarLodTickInterval = 0.2f;
+		private float nextFarLodCheckAt;
+		private bool farFromPlayersLod;
+		private float farLodAccumulatedDelta;
+		/// <summary>True quando nenhum jogador esta perto (o motor roda em LOD).</summary>
+		public bool IsFarFromPlayersLod => farFromPlayersLod;
+
 		private void Update()
 		{
 			if (!Provider.isServer || !hasInitialized || !characterController.enabled)
@@ -628,6 +636,30 @@ namespace SDG.Unturned
 			}
 
 			float deltaTime = Time.deltaTime;
+			// LOD de desempenho (2026-12-26): longe de todos os jogadores (mais de
+			// FarFromPlayersRadius), ninguem ve este NPC. O motor inteiro (cerebro,
+			// rota, fisica) roda so ~5x por segundo, com o tempo acumulado, entao a
+			// distancia percorrida e a mesma. Perto de um jogador volta a rodar todo
+			// frame. O servidor continua dono do movimento.
+			if (Time.time >= nextFarLodCheckAt)
+			{
+				nextFarLodCheckAt = Time.time + 1f + Random.Range(0f, 0.25f);
+				farFromPlayersLod = !MobileNPCNavMeshService.IsNearAnyPlayer(transform.position,
+					MobileNPCIndependentRouteProvider.FarFromPlayersRadius);
+			}
+			if (farFromPlayersLod)
+			{
+				farLodAccumulatedDelta += deltaTime;
+				if (farLodAccumulatedDelta < FarLodTickInterval)
+					return;
+				deltaTime = Mathf.Min(farLodAccumulatedDelta, 0.5f);
+				farLodAccumulatedDelta = 0f;
+			}
+			else if (farLodAccumulatedDelta > 0f)
+			{
+				deltaTime += Mathf.Min(farLodAccumulatedDelta, 0.5f);
+				farLodAccumulatedDelta = 0f;
+			}
 			if (monitoringHybridPath)
 			{
 				// The motor owns the actual route index. A verified physical
